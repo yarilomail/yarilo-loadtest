@@ -25,7 +25,10 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  # Lint and Test are required PR checks; a push only lands a commit a PR
+  # has already checked, so push runs build alone.
   lint:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -68,6 +71,7 @@ jobs:
           dockerfile: Dockerfile
 
   test:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -87,8 +91,7 @@ jobs:
         run: go test -race ./...
 
   build:
-    needs: [lint, test]
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
