@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -397,6 +398,12 @@ func (d *Driver) readOp(ctx context.Context, c *Client, col *stats.Collector) er
 	if err := methodArgs(body, "g0", &g); err != nil {
 		return err
 	}
+	if !c.read {
+		// Once per client: what the account holds is what the steady state
+		// works from, and a run whose imports outnumber everything else is
+		// explained by this line or by nothing.
+		slog.Info("jmap: first read", "user", c.user, "total", q.Total, "window", len(g.List), "state", g.State)
+	}
 	c.read = true
 	c.total, c.imported = q.Total, 0
 	c.state = g.State
@@ -740,7 +747,8 @@ func (c *Client) doTyped(ctx context.Context, method, url string, payload []byte
 	if err != nil {
 		return nil, fmt.Errorf("jmap: read %s %s: %w", method, url, err)
 	}
-	if resp.StatusCode != http.StatusOK {
+	// 2xx, not 200 alone: an upload answers 201 Created (RFC 8620 §6.1).
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return body, fmt.Errorf("jmap: %s %s: %s: %s", method, url, resp.Status, snippet(body))
 	}
 	return body, nil

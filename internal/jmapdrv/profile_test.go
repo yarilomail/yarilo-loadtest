@@ -96,6 +96,8 @@ func (f *mailFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.uploads++
 		f.mu.Unlock()
+		// 201, as RFC 8620 §6.1 has an upload answer.
+		w.WriteHeader(http.StatusCreated)
 		fmt.Fprint(w, `{"accountId":"acct-1","blobId":"blob-1","type":"message/rfc822","size":10}`)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/":
 		var env struct {
