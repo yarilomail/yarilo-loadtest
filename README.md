@@ -222,6 +222,34 @@ server refusing everything as a healthy one.
 alone — on the server, the difference between an index lookup and going to the
 message store — and `-threads` adds a `Thread/get` for what the query returned.
 
+**`-profile` weights the operations**, as it weights the IMAP commands. Without
+it a run is the read path alone, as before the driver had a mix:
+
+```sh
+yarilo-loadtest -protocol jmap -addr https://mail.example.com \
+  -users u1@d00001.test:10 -password 'secret' -concurrency 8 -duration 90s \
+  -profile 'read=40,changes=25,flag=15,move=10,import=5,destroy=5' -msgs 100
+```
+
+| Operation | What it sends | Summary row |
+|:---|:---|:---|
+| `read` | `Mailbox/get`, then `Email/query` and `Email/get` in one request | `Mailbox/get`, `Email/query+get` |
+| `changes` | `Email/changes` from the client's last state, and `Email/get` of what was created or updated | `Email/changes+get` |
+| `flag` | `Email/set` toggling `$seen` on a message of the window | `Email/set keywords` |
+| `move` | `Email/set mailboxIds` between INBOX and the `Load` folder | `Email/set mailboxIds` |
+| `import` | an upload, then `Email/import` into INBOX | `upload+Email/import` |
+| `destroy` | `Email/set destroy` of the oldest message of the window | `Email/set destroy` |
+
+Every client reads first: the writes work from the window that read returned,
+and a poll from the state it gave. A profile that writes keeps each account near
+`-msgs`, as the IMAP driver does: below it a client imports, above twice it
+destroys. It also needs a `Load` folder, created at the start when the account
+has none and `-create-mailboxes` is on.
+
+**A message another client destroyed is not an error.** Several clients share an
+account, so an update or a destroy that finds its message gone (`notFound`)
+drops it from the window. Any other refusal is an error.
+
 ### stall-watch
 
 Not a driver: it drives nothing and measures nothing. It watches a run somebody

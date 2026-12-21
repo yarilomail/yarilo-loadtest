@@ -59,7 +59,7 @@ var (
 	flagCreate     = flag.Bool("create-mailboxes", true, "create the mailbox set before the run")
 	flagMsgs       = flag.Int("msgs", 100, "message count each client keeps its mailbox near")
 	flagProfileStr = flag.String("profile", "",
-		"command weights, e.g. 'append=30,fetch=30,store=15,search=5'; empty uses the default mix")
+		"IMAP command or JMAP operation weights, e.g. 'append=30,fetch=30,store=15' or 'read=40,changes=25,flag=15'; empty uses the driver's default")
 
 	flagRetr = flag.Int("retr", 10, "messages one POP3 session retrieves; 0 surveys without retrieving")
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
@@ -126,7 +126,7 @@ func main() {
 	case "pop3":
 		err = runPOP3(ctx, c)
 	case "jmap":
-		err = runJMAP(ctx, c)
+		err = runJMAP(ctx, c, src)
 	case "":
 		fail("-protocol is required (lmtp | imap | pop3 | jmap)")
 	default:
@@ -240,7 +240,7 @@ func runPOP3(ctx context.Context, c *stats.Collector) error {
 //
 // -addr is a base URL here rather than host:port, because JMAP is HTTP and the
 // API endpoint is read out of the session resource rather than assembled.
-func runJMAP(ctx context.Context, c *stats.Collector) error {
+func runJMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 	users, uerr := expandRecipients("-users", *flagUsers)
 	if uerr != nil {
 		fail("%v", uerr)
@@ -256,22 +256,37 @@ func runJMAP(ctx context.Context, c *stats.Collector) error {
 		}
 		base = scheme + base
 	}
+	profile, perr := jmapdrv.ParseProfile(*flagProfileStr)
+	if perr != nil {
+		fail("%v", perr)
+	}
 	d, err := jmapdrv.New(jmapdrv.Config{
-		BaseURL:     base,
-		Users:       users,
-		Password:    *flagPassword,
-		Insecure:    *flagInsecure,
-		Timeout:     *flagTimeout,
-		Window:      *flagWindow,
-		FetchBodies: *flagBodies,
-		Threads:     *flagThreads,
+		BaseURL:         base,
+		Users:           users,
+		Password:        *flagPassword,
+		Insecure:        *flagInsecure,
+		Timeout:         *flagTimeout,
+		Window:          *flagWindow,
+		FetchBodies:     *flagBodies,
+		Threads:         *flagThreads,
+		Profile:         profile,
+		TargetMessages:  *flagMsgs,
+		CreateMailboxes: *flagCreate,
+		Source:          src,
+		Corpus: corpus.Spec{
+			MinSize:         *flagMinSize,
+			MaxSize:         *flagMaxSize,
+			AttachmentRatio: *flagAttachRate,
+			Seed:            *flagSeed,
+		},
 	})
 	if err != nil {
 		fail("%v", err)
 	}
 	slog.Info("loadtest: starting", "protocol", "jmap", "base_url", base,
 		"users", len(users), "concurrency", *flagConcurrency,
-		"window", *flagWindow, "bodies", *flagBodies, "threads", *flagThreads)
+		"window", *flagWindow, "bodies", *flagBodies, "threads", *flagThreads,
+		"profile", *flagProfileStr, "msgs", *flagMsgs)
 
 	// One client per worker, built once: the session it discovers and the
 	// connection it keeps are what a JMAP client holds, and rebuilding either
