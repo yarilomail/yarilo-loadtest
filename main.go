@@ -39,6 +39,7 @@ var (
 	flagIterations  = flag.Int("iterations", 0, "stop after this many operations (set this or -duration)")
 	flagRampUp      = flag.Duration("ramp-up", 2*time.Second, "spread client starts over this window")
 	flagStopOnError = flag.Bool("stop-on-error", false, "end the run at the first protocol error")
+	flagMaxErrRow   = flag.Int("max-errors-in-row", 0, "stop a client after this many failed operations in a row, and exit non-zero; 0 never stops one")
 	flagTimeout     = flag.Duration("timeout", 30*time.Second, "per-command timeout")
 
 	flagRecipients = flag.String("recipients", "", "comma-separated LMTP recipients, or user<N>@domain:count to expand count addresses from N")
@@ -180,12 +181,13 @@ func runLMTP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 		"min_size", *flagMinSize, "max_size", *flagMaxSize, "attachment_ratio", *flagAttachRate)
 
 	return driver.Run(ctx, driver.Options{
-		Addr:        *flagAddr,
-		Concurrency: *flagConcurrency,
-		Duration:    *flagDuration,
-		Iterations:  *flagIterations,
-		RampUp:      *flagRampUp,
-		StopOnError: *flagStopOnError,
+		Addr:            *flagAddr,
+		Concurrency:     *flagConcurrency,
+		Duration:        *flagDuration,
+		Iterations:      *flagIterations,
+		RampUp:          *flagRampUp,
+		StopOnError:     *flagStopOnError,
+		MaxErrorsInARow: *flagMaxErrRow,
 	}, c, func(ctx context.Context, id int, c *stats.Collector) error {
 		return d.Deliver(ctx, id, c)
 	})
@@ -225,12 +227,13 @@ func runPOP3(ctx context.Context, c *stats.Collector) error {
 	}
 
 	return driver.Run(ctx, driver.Options{
-		Addr:        *flagAddr,
-		Concurrency: *flagConcurrency,
-		Duration:    *flagDuration,
-		Iterations:  *flagIterations,
-		RampUp:      *flagRampUp,
-		StopOnError: *flagStopOnError,
+		Addr:            *flagAddr,
+		Concurrency:     *flagConcurrency,
+		Duration:        *flagDuration,
+		Iterations:      *flagIterations,
+		RampUp:          *flagRampUp,
+		StopOnError:     *flagStopOnError,
+		MaxErrorsInARow: *flagMaxErrRow,
 	}, c, d.Session)
 }
 
@@ -296,12 +299,13 @@ func runJMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 		clients[i] = d.NewClient()
 	}
 	return driver.Run(ctx, driver.Options{
-		Addr:        base,
-		Concurrency: *flagConcurrency,
-		Duration:    *flagDuration,
-		Iterations:  *flagIterations,
-		RampUp:      *flagRampUp,
-		StopOnError: *flagStopOnError,
+		Addr:            base,
+		Concurrency:     *flagConcurrency,
+		Duration:        *flagDuration,
+		Iterations:      *flagIterations,
+		RampUp:          *flagRampUp,
+		StopOnError:     *flagStopOnError,
+		MaxErrorsInARow: *flagMaxErrRow,
 	}, c, func(ctx context.Context, id int, c *stats.Collector) error {
 		return d.Iterate(ctx, clients[id%len(clients)], c)
 	})
@@ -366,12 +370,13 @@ func runIMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 		return err
 	}
 	return driver.Run(ctx, driver.Options{
-		Addr:        *flagAddr,
-		Concurrency: *flagConcurrency,
-		Duration:    *flagDuration,
-		Iterations:  *flagIterations,
-		RampUp:      *flagRampUp,
-		StopOnError: *flagStopOnError,
+		Addr:            *flagAddr,
+		Concurrency:     *flagConcurrency,
+		Duration:        *flagDuration,
+		Iterations:      *flagIterations,
+		RampUp:          *flagRampUp,
+		StopOnError:     *flagStopOnError,
+		MaxErrorsInARow: *flagMaxErrRow,
 	}, c, d.RunClient)
 }
 

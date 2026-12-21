@@ -352,6 +352,14 @@ every clean run report failures that scaled with the load; `-stop-on-error`
 could not be used for the job it exists for, because the noise it fired on was
 its own.
 
+**A failing client calls again at once.** With every operation failing, a run
+measures how fast the tool can fail and loads what it fails against: on the
+stand a job whose API host did not resolve sent 291 925 requests in 45 s.
+`-max-errors-in-row N` stops a client after N failed operations in a row, so a
+run against a server refusing everything ends with at most N operations per
+client, and exits non-zero. A success starts the count again. The default, 0,
+never stops a client: the threshold is the job's to set.
+
 `DATA` is the command and its `354` reply; `BODY` is the transfer and the
 per-recipient replies that follow it. They are separate rows because they are
 separate measurements — microseconds against hundreds of milliseconds — and one
@@ -375,6 +383,7 @@ Kubernetes Job fails without anything parsing the output.
 | `-iterations` | — | stop after this many operations |
 | `-ramp-up` | 2s | spread client starts over this window |
 | `-stop-on-error` | false | end at the first protocol error |
+| `-max-errors-in-row` | 0 | stop a client after this many failed operations in a row, and exit non-zero; 0 never stops one |
 | `-timeout` | 30s | per-command timeout |
 | `-recipients` | — | LMTP recipients, list or `user@domain:N` |
 | `-sender` | `loadtest@yarilo.invalid` | envelope sender |

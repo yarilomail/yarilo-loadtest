@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,5 +119,53 @@ func TestStopOnErrorReportsOnlyTheRealFailure(t *testing.T) {
 	s := c.Summary()
 	if s.Errors != 1 {
 		t.Errorf("errors = %d, want 1 — only one client actually failed", s.Errors)
+	}
+}
+
+// A client whose every operation fails stops at the threshold, the run ends on
+// its own long before its bound, and it reports the stop.
+func TestAClientStopsAfterFailuresInARow(t *testing.T) {
+	var calls atomic.Int64
+	start := time.Now()
+	err := Run(context.Background(), Options{Concurrency: 3, Duration: 30 * time.Second, MaxErrorsInARow: 4},
+		stats.New(), func(context.Context, int, *stats.Collector) error {
+			calls.Add(1)
+			return errors.New("refused")
+		})
+	if err == nil {
+		t.Fatal("a run whose clients all stopped reported no error")
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the run took %v; it should end when its last client stops", took)
+	}
+	if n := calls.Load(); n != 12 {
+		t.Errorf("%d operations ran, want 3 clients x 4 failures = 12", n)
+	}
+}
+
+// A success between failures starts the count again: a flaky server is
+// measured, not abandoned.
+func TestASuccessStartsTheCountAgain(t *testing.T) {
+	var calls atomic.Int64
+	err := Run(context.Background(), Options{Concurrency: 1, Iterations: 40, MaxErrorsInARow: 3},
+		stats.New(), func(context.Context, int, *stats.Collector) error {
+			if calls.Add(1)%3 == 0 {
+				return nil
+			}
+			return errors.New("refused")
+		})
+	if err != nil {
+		t.Errorf("two failures between successes stopped the client: %v", err)
+	}
+	if n := calls.Load(); n != 40 {
+		t.Errorf("%d operations ran, want all 40", n)
+	}
+}
+
+func TestANegativeThresholdIsRefused(t *testing.T) {
+	err := Run(context.Background(), Options{Concurrency: 1, Iterations: 1, MaxErrorsInARow: -1},
+		stats.New(), func(context.Context, int, *stats.Collector) error { return nil })
+	if err == nil {
+		t.Error("a negative -max-errors-in-row was accepted")
 	}
 }

@@ -28,6 +28,11 @@ type Options struct {
 	// StopOnError ends the run at the first protocol error. Off by default: a
 	// run that stops at the first blip tells you less than one that counts them.
 	StopOnError bool
+	// MaxErrorsInARow stops a client after this many failed operations in a
+	// row; zero never stops one. A client whose every operation fails calls
+	// again at once, so without it a failing run measures how fast the tool
+	// can fail and loads what it fails against.
+	MaxErrorsInARow int
 }
 
 // Worker is one concurrent client. It is called repeatedly until the run ends;
@@ -38,6 +43,9 @@ type Worker func(ctx context.Context, id int, c *stats.Collector) error
 func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 1
+	}
+	if opts.MaxErrorsInARow < 0 {
+		return fmt.Errorf("driver: -max-errors-in-row must not be negative")
 	}
 	if opts.Duration <= 0 && opts.Iterations <= 0 {
 		return fmt.Errorf("driver: set -duration or -iterations; an unbounded run against a shared environment is not a default anyone should get by omission")
@@ -66,6 +74,7 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 		mu        sync.Mutex
 		firstErr  error
 		iterCount int
+		stopped   int
 	)
 	stagger := time.Duration(0)
 	if opts.RampUp > 0 {
@@ -83,6 +92,7 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 					return
 				}
 			}
+			inARow := 0
 			for runCtx.Err() == nil {
 				mu.Lock()
 				if opts.Iterations > 0 && iterCount >= opts.Iterations {
@@ -92,21 +102,32 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 				iterCount++
 				mu.Unlock()
 
-				if err := fn(runCtx, id, c); err != nil {
-					// A cancelled run is the bound being reached, not a fault.
-					if runCtx.Err() != nil {
-						return
-					}
-					slog.Debug("loadtest: iteration failed", "worker", id, "err", err)
+				err := fn(runCtx, id, c)
+				if err == nil {
+					inARow = 0
+					continue
+				}
+				// A cancelled run is the bound being reached, not a fault.
+				if runCtx.Err() != nil {
+					return
+				}
+				slog.Debug("loadtest: iteration failed", "worker", id, "err", err)
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				if opts.StopOnError {
+					cancel()
+					return
+				}
+				inARow++
+				if opts.MaxErrorsInARow > 0 && inARow >= opts.MaxErrorsInARow {
+					slog.Warn("loadtest: client stopped after failures in a row", "worker", id, "failures", inARow, "err", err)
 					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
+					stopped++
 					mu.Unlock()
-					if opts.StopOnError {
-						cancel()
-						return
-					}
+					return
 				}
 			}
 		}(i)
@@ -115,6 +136,10 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 
 	if opts.StopOnError {
 		return firstErr
+	}
+	if stopped > 0 {
+		return fmt.Errorf("driver: %d of %d clients stopped after %d failures in a row; first: %w",
+			stopped, opts.Concurrency, opts.MaxErrorsInARow, firstErr)
 	}
 	return nil
 }
