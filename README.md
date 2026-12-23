@@ -250,6 +250,37 @@ has none and `-create-mailboxes` is on.
 account, so an update or a destroy that finds its message gone (`notFound`)
 drops it from the window. Any other refusal is an error.
 
+**Push clients hold a push connection for the run**, next to the request mix:
+`-push-eventsource N` clients each hold the session's EventSource stream (RFC
+8620 §7.3) for every type, and `-push-websocket N` clients each hold a JMAP
+WebSocket (RFC 8887) with push on. They take accounts in turn with the request
+clients and stop when the mix does.
+
+```sh
+yarilo-loadtest -protocol jmap -addr https://mail.example.com \
+  -users u1@d00001.test:10 -password 'secret' -concurrency 8 -duration 90s \
+  -profile 'read=40,changes=25,flag=15,move=10,import=5,destroy=5' \
+  -push-eventsource 4 -push-websocket 4 -push-ping 10s
+```
+
+`-push-ping` is the pace a push client asks events at. An EventSource asks the
+server for a `ping` event at it; a WebSocket sends a `Core/echo` at it, since
+RFC 8887 has no ping message. Either way a healthy connection has an event at
+least once a ping.
+
+| Summary row | What it counts | An error is |
+|:---|:---|:---|
+| `push <kind> open` | opening the connection | a refused or failed open |
+| `push <kind> stream` | the life of a connection the server ended | every row: the server ended it |
+| `push <kind> gap` | the time between two events on one connection | a gap over two pings |
+
+A dropped connection is opened again at once, as a client does: an EventSource
+with `Last-Event-ID` set to the last event id, a WebSocket with
+`WebSocketPushEnable` carrying the last `pushState`. So the rows show what a
+server restart costs push from both sides:
+- a drop the client saw and repaired: a `stream` error and one more `open`;
+- a break the server side repaired without a drop: a `gap` error alone.
+
 ### stall-watch
 
 Not a driver: it drives nothing and measures nothing. It watches a run somebody
@@ -397,6 +428,9 @@ Kubernetes Job fails without anything parsing the output.
 | `-window` | 20 | JMAP: messages one `Email/query` returns |
 | `-bodies` | false | JMAP: fetch body values, not metadata alone |
 | `-threads` | false | JMAP: also `Thread/get` the returned threads |
+| `-push-eventsource` | 0 | JMAP: clients that each hold an EventSource push stream |
+| `-push-websocket` | 0 | JMAP: clients that each hold a WebSocket with push on |
+| `-push-ping` | 10s | JMAP: the pace push clients ask events at; a gap over twice it is an error |
 | `-retr` | 10 | POP3: messages one session retrieves; `0` surveys without retrieving |
 | `-delete` | false | POP3: `DELE` what was retrieved — consumes the corpus |
 | `-uidl` | false | POP3: ask for the unique-id listing |

@@ -132,6 +132,10 @@ type session struct {
 	Accounts    map[string]account `json:"accounts"`
 	Primary     map[string]string  `json:"primaryAccounts"`
 	Username    string             `json:"username"`
+	// EventSourceURL and Capabilities are what a push client opens (RFC 8620
+	// §7.3, RFC 8887 §4).
+	EventSourceURL string                     `json:"eventSourceUrl"`
+	Capabilities   map[string]json.RawMessage `json:"capabilities"`
 }
 
 type account struct {
@@ -168,6 +172,8 @@ type Client struct {
 	read        bool
 	state       string
 	total       int
+	// lastEventID and pushState are where a push client resumes from.
+	lastEventID, pushState string
 	// imported is what this client imported since its last read: the read
 	// reports the count, and the steady state must not import past the target
 	// in between.
