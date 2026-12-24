@@ -273,13 +273,19 @@ least once a ping.
 | `push <kind> open` | opening the connection | a refused or failed open |
 | `push <kind> stream` | the life of a connection the server ended | every row: the server ended it |
 | `push <kind> gap` | the time between two events on one connection | a gap over two pings |
+| `push <kind> tail` | at the end of the run, the time since each open connection's last event | a silence over `-push-silence` |
 
 A dropped connection is opened again at once, as a client does: an EventSource
 with `Last-Event-ID` set to the last event id, a WebSocket with
 `WebSocketPushEnable` carrying the last `pushState`. So the rows show what a
 server restart costs push from both sides:
 - a drop the client saw and repaired: a `stream` error and one more `open`;
-- a break the server side repaired without a drop: a `gap` error alone.
+- a break the server side repaired without a drop: a `gap` error alone;
+- a connection that went silent and stayed open to the deadline: a `tail`
+  error, since no next event closes its gap.
+
+`-push-silence` (default 20s) must be above `-push-ping`, or a live connection
+between two events would count as silent.
 
 ### stall-watch
 
@@ -431,6 +437,7 @@ Kubernetes Job fails without anything parsing the output.
 | `-push-eventsource` | 0 | JMAP: clients that each hold an EventSource push stream |
 | `-push-websocket` | 0 | JMAP: clients that each hold a WebSocket with push on |
 | `-push-ping` | 10s | JMAP: the pace push clients ask events at; a gap over twice it is an error |
+| `-push-silence` | 20s | JMAP: a push connection with no event for longer than this when the run ends is an error; must be above `-push-ping` |
 | `-retr` | 10 | POP3: messages one session retrieves; `0` surveys without retrieving |
 | `-delete` | false | POP3: `DELE` what was retrieved — consumes the corpus |
 | `-uidl` | false | POP3: ask for the unique-id listing |

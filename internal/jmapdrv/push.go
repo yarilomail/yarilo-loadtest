@@ -35,11 +35,16 @@ type PushConfig struct {
 	// Core/echo on a WebSocket. A gap between two events over twice it is a
 	// stall the server's side did not report.
 	Ping time.Duration
+	// Silence is how long a stream may have gone without an event when the
+	// run ends before it counts as an error, on its own row: a stream that
+	// stopped getting events and stays open to the deadline leaves no gap.
+	Silence time.Duration
 }
 
 var (
 	errStreamDropped = errors.New("jmap push: the server ended the stream")
 	errLongGap       = errors.New("jmap push: no event for over two pings")
+	errSilentAtEnd   = errors.New("jmap push: no event for over -push-silence when the run ended")
 )
 
 // RunPush holds the push connections until ctx ends. Each kind has its rows:
@@ -47,6 +52,8 @@ var (
 //	push <kind> open    opening the connection, with its errors
 //	push <kind> stream  a connection's life; an error when the server ended it
 //	push <kind> gap     time between two events; an error over two pings
+//	push <kind> tail    at the end, time since the stream's last event; an
+//	                    error over -push-silence
 //
 // A dropped connection is opened again at once, an EventSource with the last
 // event id and a WebSocket with the last pushState, as a client does.
@@ -57,14 +64,17 @@ func (d *Driver) RunPush(ctx context.Context, cfg PushConfig, col *stats.Collect
 	if cfg.EventSource+cfg.WebSocket > 0 && cfg.Ping <= 0 {
 		return fmt.Errorf("jmap push: -push-ping must be positive")
 	}
+	if cfg.EventSource+cfg.WebSocket > 0 && cfg.Silence <= cfg.Ping {
+		return fmt.Errorf("jmap push: -push-silence %v must be above -push-ping %v, or a live stream between two events counts as silent", cfg.Silence, cfg.Ping)
+	}
 	var wg sync.WaitGroup
 	for range cfg.EventSource {
 		c := d.NewClient()
-		wg.Go(func() { holdPush(ctx, c, col, PushEventSource, cfg.Ping, c.eventSource) })
+		wg.Go(func() { holdPush(ctx, c, col, PushEventSource, cfg, c.eventSource) })
 	}
 	for range cfg.WebSocket {
 		c := d.NewClient()
-		wg.Go(func() { holdPush(ctx, c, col, PushWebSocket, cfg.Ping, c.webSocket) })
+		wg.Go(func() { holdPush(ctx, c, col, PushWebSocket, cfg, c.webSocket) })
 	}
 	wg.Wait()
 	return nil
@@ -74,7 +84,8 @@ func (d *Driver) RunPush(ctx context.Context, cfg PushConfig, col *stats.Collect
 // the connection ends, nil when ctx ended it.
 type pushConn func(ctx context.Context, ping time.Duration, opened func(error), ev func()) error
 
-func holdPush(ctx context.Context, c *Client, col *stats.Collector, kind string, ping time.Duration, conn pushConn) {
+func holdPush(ctx context.Context, c *Client, col *stats.Collector, kind string, cfg PushConfig, conn pushConn) {
+	ping := cfg.Ping
 	for ctx.Err() == nil {
 		if c.sess == nil {
 			if err := c.discover(ctx, col); err != nil {
@@ -102,6 +113,14 @@ func holdPush(ctx context.Context, c *Client, col *stats.Collector, kind string,
 		start := time.Now()
 		err := conn(ctx, ping, opened, ev)
 		if ctx.Err() != nil {
+			if !last.IsZero() {
+				silence := time.Since(last)
+				var serr error
+				if silence > cfg.Silence {
+					serr = errSilentAtEnd
+				}
+				col.Observe("push "+kind+" tail", silence, serr)
+			}
 			return
 		}
 		if !last.IsZero() {

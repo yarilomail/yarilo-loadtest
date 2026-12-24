@@ -117,7 +117,7 @@ func runPush(t *testing.T, base string, cfg jmapdrv.PushConfig, d time.Duration)
 // from the last event id it saw.
 func TestEventSourceReopensFromTheLastEventID(t *testing.T) {
 	p := &pushServer{}
-	sum := runPush(t, p.start(t), jmapdrv.PushConfig{EventSource: 1, Ping: time.Second}, 1500*time.Millisecond)
+	sum := runPush(t, p.start(t), jmapdrv.PushConfig{EventSource: 1, Ping: time.Second, Silence: 2 * time.Second}, 1500*time.Millisecond)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.esOpens < 2 || p.lastEventIDs[0] != "" || p.lastEventIDs[1] != "2" {
@@ -138,7 +138,7 @@ func TestEventSourceReopensFromTheLastEventID(t *testing.T) {
 // carrying the last pushState, and the client echoes at the ping.
 func TestWebSocketReopensFromTheLastPushState(t *testing.T) {
 	p := &pushServer{}
-	sum := runPush(t, p.start(t), jmapdrv.PushConfig{WebSocket: 1, Ping: 200 * time.Millisecond}, 1500*time.Millisecond)
+	sum := runPush(t, p.start(t), jmapdrv.PushConfig{WebSocket: 1, Ping: 200 * time.Millisecond, Silence: time.Second}, 1500*time.Millisecond)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.wsOpens < 2 || p.pushStates[0] != "" || p.pushStates[1] != "p1" {
@@ -173,7 +173,7 @@ func TestASilentStreamCountsALongGap(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	sum := runPush(t, srv.URL, jmapdrv.PushConfig{EventSource: 1, Ping: time.Second}, 3*time.Second)
+	sum := runPush(t, srv.URL, jmapdrv.PushConfig{EventSource: 1, Ping: time.Second, Silence: 2 * time.Second}, 3*time.Second)
 	if s := sum.Commands["push eventsource gap"]; s.Count != 1 || s.Errors != 1 {
 		t.Errorf("gap row %+v, want one gap over two pings", s)
 	}
@@ -184,8 +184,68 @@ func TestPushNeedsAPositivePing(t *testing.T) {
 	if err := drv.RunPush(context.Background(), jmapdrv.PushConfig{EventSource: 1}, stats.New()); err == nil {
 		t.Error("a push profile without a ping ran")
 	}
-	if err := drv.RunPush(context.Background(), jmapdrv.PushConfig{WebSocket: -1, Ping: time.Second}, stats.New()); err == nil {
+	if err := drv.RunPush(context.Background(), jmapdrv.PushConfig{WebSocket: -1, Ping: time.Second, Silence: 2 * time.Second}, stats.New()); err == nil {
 		t.Error("a negative client count ran")
+	}
+	if err := drv.RunPush(context.Background(), jmapdrv.PushConfig{EventSource: 1, Ping: time.Second, Silence: time.Second}, stats.New()); err == nil {
+		t.Error("a silence threshold not above the ping ran")
+	}
+}
+
+// silentAfter serves an EventSource that sends events every interval for
+// talk, then nothing until the client goes, as a stream whose backend died
+// without closing it.
+func silentAfter(t *testing.T, interval, talk time.Duration) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jmap", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"apiUrl":"/api","eventSourceUrl":"/es","accounts":{"A1":{}},"primaryAccounts":{"urn:ietf:params:jmap:mail":"A1"}}`)
+	})
+	mux.HandleFunc("/es", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flush(w)
+		stop := time.After(talk)
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-stop:
+				<-r.Context().Done()
+				return
+			case <-time.After(interval):
+				_, _ = fmt.Fprint(w, "data: {}\n\n")
+				flush(w)
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// At the end of the run a stream that went silent counts on the tail row as
+// an error once the silence is over -push-silence; a stream that kept
+// getting events counts on it clean.
+func TestAStreamSilentUntilTheEndIsAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		talk       time.Duration
+		wantErrors int
+	}{
+		{"silent for the last second", 500 * time.Millisecond, 1},
+		{"events to the end", time.Hour, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := silentAfter(t, 100*time.Millisecond, tc.talk)
+			sum := runPush(t, base, jmapdrv.PushConfig{EventSource: 1, Ping: 200 * time.Millisecond, Silence: 600 * time.Millisecond}, 1500*time.Millisecond)
+			s := sum.Commands["push eventsource tail"]
+			if s.Count != 1 || s.Errors != tc.wantErrors {
+				t.Fatalf("tail row %+v, want one stream with %d errors", s, tc.wantErrors)
+			}
+			if s := sum.Commands["push eventsource stream"]; s.Count != 0 {
+				t.Errorf("stream row %+v: the stream was never dropped", s)
+			}
+		})
 	}
 }
 

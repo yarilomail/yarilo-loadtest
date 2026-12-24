@@ -66,12 +66,13 @@ var (
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
 	flagUIDL = flag.Bool("uidl", false, "POP3: ask for the unique-id listing as a keep-mail-on-server client does")
 
-	flagWindow   = flag.Int("window", 20, "JMAP: messages one Email/query returns")
-	flagBodies   = flag.Bool("bodies", false, "JMAP: ask Email/get for body values, not metadata alone")
-	flagThreads  = flag.Bool("threads", false, "JMAP: also Thread/get the threads the query returned")
-	flagPushES   = flag.Int("push-eventsource", 0, "JMAP: clients that each hold an EventSource push stream for the run")
-	flagPushWS   = flag.Int("push-websocket", 0, "JMAP: clients that each hold a WebSocket with push on for the run")
-	flagPushPing = flag.Duration("push-ping", 10*time.Second, "JMAP: the pace push clients ask events at; a gap over twice it counts as a stall")
+	flagWindow      = flag.Int("window", 20, "JMAP: messages one Email/query returns")
+	flagBodies      = flag.Bool("bodies", false, "JMAP: ask Email/get for body values, not metadata alone")
+	flagThreads     = flag.Bool("threads", false, "JMAP: also Thread/get the threads the query returned")
+	flagPushES      = flag.Int("push-eventsource", 0, "JMAP: clients that each hold an EventSource push stream for the run")
+	flagPushWS      = flag.Int("push-websocket", 0, "JMAP: clients that each hold a WebSocket with push on for the run")
+	flagPushPing    = flag.Duration("push-ping", 10*time.Second, "JMAP: the pace push clients ask events at; a gap over twice it counts as a stall")
+	flagPushSilence = flag.Duration("push-silence", 20*time.Second, "JMAP: a push stream with no event for longer than this when the run ends counts as an error; must be above -push-ping")
 
 	flagMbox     = flag.String("mbox", "", "replay messages from this mbox file instead of generating them")
 	flagInterval = flag.Duration("interval", time.Second, "how often to print the live table; 0 disables it")
@@ -308,7 +309,7 @@ func runJMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 	pushDone := make(chan error, 1)
 	go func() {
 		pushDone <- d.RunPush(pushCtx, jmapdrv.PushConfig{
-			EventSource: *flagPushES, WebSocket: *flagPushWS, Ping: *flagPushPing,
+			EventSource: *flagPushES, WebSocket: *flagPushWS, Ping: *flagPushPing, Silence: *flagPushSilence,
 		}, c)
 	}()
 	err = driver.Run(ctx, driver.Options{
