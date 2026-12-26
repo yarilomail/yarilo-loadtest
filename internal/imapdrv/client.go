@@ -26,6 +26,8 @@ type client struct {
 	br      *bufio.Reader
 	tag     atomic.Uint64
 	timeout time.Duration
+	// idleTag is the tag of the IDLE in progress, for the DONE that ends it.
+	idleTag string
 }
 
 func dial(addr string, useTLS, insecure bool, timeout time.Duration) (*client, error) {

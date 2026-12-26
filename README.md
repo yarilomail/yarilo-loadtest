@@ -129,6 +129,24 @@ whole bodies. Weights are relative, so one can be changed without rebalancing
 the rest, and selection is deterministic: two runs with one profile issue the
 same proportions, so a comparison differs by the server rather than by chance.
 
+**IDLE clients hold a session in IDLE for the run** (RFC 2177), next to the
+command mix: `-idle N` clients each log in, select a mailbox of the set and
+enter IDLE. They take users and mailboxes in turn, so the mix's appends and
+expunges reach them as untagged responses. Every `-idle-refresh` (default 1m)
+a client ends its IDLE with `DONE` and starts another: the tagged `OK` to
+`DONE` shows the server still serves the session.
+
+| Row | Measures | Error when |
+|:--|:--|:--|
+| `IDLE open` | connect, `LOGIN`, `SELECT` and `IDLE` up to its `+` | a refused or failed open |
+| `IDLE stream` | the life of a session the server ended | every row: the server ended it (EOF or `* BYE`) |
+| `IDLE done` | `DONE` up to the tagged `OK` | no tagged `OK` |
+| `IDLE count` | each `EXISTS` in the session | the count fell with no `EXPUNGE` to explain it |
+
+A session the server ended is opened again at once; a failed open is tried
+again after `-idle-reopen` (default 1s). So the rows show what a backend restart
+costs a client that only waits for mail.
+
 ### Corpus
 
 Two sources, for two different questions.
@@ -431,6 +449,9 @@ Kubernetes Job fails without anything parsing the output.
 | `-users` | — | IMAP users, list or `user@domain:N` |
 | `-password` | — | password for every user |
 | `-tls` / `-insecure` | false | implicit TLS; skip certificate verification |
+| `-idle` | 0 | IMAP: clients that each hold a session in IDLE |
+| `-idle-refresh` | 1m | IMAP: how often an IDLE client ends its IDLE with `DONE` and starts another |
+| `-idle-reopen` | 1s | IMAP: the pause before a failed IDLE open is tried again |
 | `-window` | 20 | JMAP: messages one `Email/query` returns |
 | `-bodies` | false | JMAP: fetch body values, not metadata alone |
 | `-threads` | false | JMAP: also `Thread/get` the returned threads |

@@ -32,6 +32,11 @@ type fakeIMAP struct {
 	// that the client's view tracks the server rather than itself.
 	counts     map[string]int
 	dropAppend bool
+	// idleEvents are sent after the "+" of the first IDLE on the first
+	// connection; idleClose then closes that connection.
+	idleEvents []string
+	idleClose  bool
+	idleConns  int
 }
 
 // issued counts how many times a verb reached the server.
@@ -76,6 +81,7 @@ func (f *fakeIMAP) handle(conn net.Conn) {
 	fmt.Fprint(conn, "* OK fake IMAP ready\r\n")
 
 	var selected string
+	idleCount := 0
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
@@ -148,6 +154,27 @@ func (f *fakeIMAP) handle(conn net.Conn) {
 			fmt.Fprintf(conn, "* 1 FETCH (FLAGS (\\Seen))\r\n%s OK stored\r\n", tag)
 		case "SEARCH":
 			fmt.Fprintf(conn, "* SEARCH 1 2\r\n%s OK searched\r\n", tag)
+		case "IDLE":
+			fmt.Fprint(conn, "+ idling\r\n")
+			f.mu.Lock()
+			first := idleCount == 0 && f.idleConns == 0
+			idleCount++
+			if first {
+				f.idleConns++
+			}
+			f.mu.Unlock()
+			if first {
+				for _, e := range f.idleEvents {
+					fmt.Fprintf(conn, "%s\r\n", e)
+				}
+				if f.idleClose {
+					return
+				}
+			}
+			if l, err := br.ReadString('\n'); err != nil || strings.TrimSpace(l) != "DONE" {
+				return
+			}
+			fmt.Fprintf(conn, "%s OK idle done\r\n", tag)
 		case "LOGOUT":
 			fmt.Fprintf(conn, "* BYE\r\n%s OK logged out\r\n", tag)
 			return

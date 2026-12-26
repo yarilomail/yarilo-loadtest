@@ -62,6 +62,10 @@ var (
 	flagProfileStr = flag.String("profile", "",
 		"IMAP command or JMAP operation weights, e.g. 'append=30,fetch=30,store=15' or 'read=40,changes=25,flag=15'; empty uses the driver's default")
 
+	flagIdle        = flag.Int("idle", 0, "IMAP: clients that each hold a session in IDLE for the run")
+	flagIdleRefresh = flag.Duration("idle-refresh", time.Minute, "IMAP: how often an IDLE client ends its IDLE with DONE and starts another")
+	flagIdleReopen  = flag.Duration("idle-reopen", time.Second, "IMAP: the pause before an IDLE client tries a failed open again")
+
 	flagRetr = flag.Int("retr", 10, "messages one POP3 session retrieves; 0 surveys without retrieving")
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
 	flagUIDL = flag.Bool("uidl", false, "POP3: ask for the unique-id listing as a keep-mail-on-server client does")
@@ -378,14 +382,24 @@ func runIMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 	}
 	slog.Info("loadtest: starting", "protocol", "imap", "addr", *flagAddr,
 		"users", len(users), "mailboxes_per_user", len(d.Mailboxes()),
-		"clients", *flagConcurrency, "target_messages", *flagMsgs, "tls", *flagTLS)
+		"clients", *flagConcurrency, "target_messages", *flagMsgs, "tls", *flagTLS,
+		"idle", *flagIdle)
 
 	// Mailbox creation happens before the clock starts: a run whose first
 	// operations are CREATE measures setup, not steady state.
 	if err := d.Prepare(ctx); err != nil {
 		return err
 	}
-	return driver.Run(ctx, driver.Options{
+	// IDLE clients hold their sessions while the mix runs, and stop when it
+	// does.
+	idleCtx, stopIdle := context.WithCancel(ctx)
+	idleDone := make(chan error, 1)
+	go func() {
+		idleDone <- d.RunIdle(idleCtx, imapdrv.IdleConfig{
+			Clients: *flagIdle, Refresh: *flagIdleRefresh, Reopen: *flagIdleReopen,
+		}, c)
+	}()
+	err = driver.Run(ctx, driver.Options{
 		Addr:            *flagAddr,
 		Concurrency:     *flagConcurrency,
 		Duration:        *flagDuration,
@@ -394,6 +408,8 @@ func runIMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 		StopOnError:     *flagStopOnError,
 		MaxErrorsInARow: *flagMaxErrRow,
 	}, c, d.RunClient)
+	stopIdle()
+	return errors.Join(err, <-idleDone)
 }
 
 func splitList(s string) []string {
