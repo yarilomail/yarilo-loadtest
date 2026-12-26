@@ -475,3 +475,27 @@ func TestZeroTargetDoesNotExpunge(t *testing.T) {
 		t.Errorf("a run with -msgs=0 issued %d EXPUNGEs against a mailbox it did not fill", expunges)
 	}
 }
+
+// -timeout bounds one command, not the session: a session that outlives it
+// must keep working rather than fail its next read with an i/o timeout.
+func TestASessionOutlivesTheCommandTimeout(t *testing.T) {
+	srv := newFake()
+	addr := srv.serve(t)
+	d, err := imapdrv.New(imapdrv.Config{
+		Addr: addr, Password: "pw", Timeout: 100 * time.Millisecond,
+		Users: []string{"u1@example.com"}, MailboxesPerUser: 1,
+		Profile: imapdrv.Profile{Noop: 1},
+		Corpus:  corpus.Spec{MinSize: 1024, MaxSize: 1024, Seed: 1},
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	c := stats.New()
+	runFor(t, d, 0, c, 400*time.Millisecond)
+	if logins := srv.snapshot(func(f *fakeIMAP) []string { return f.logins }); len(logins) != 1 {
+		t.Errorf("client logged in %d times, want 1", len(logins))
+	}
+	if s := c.Summary(); s.Errors != 0 {
+		t.Errorf("errors = %d, first NOOP error %q", s.Errors, s.Commands["NOOP"].FirstError)
+	}
+}

@@ -22,9 +22,10 @@ import (
 // general-purpose library: a load generator that hides protocol detail behind
 // an abstraction cannot be trusted to say what it actually sent.
 type client struct {
-	conn net.Conn
-	br   *bufio.Reader
-	tag  atomic.Uint64
+	conn    net.Conn
+	br      *bufio.Reader
+	tag     atomic.Uint64
+	timeout time.Duration
 }
 
 func dial(addr string, useTLS, insecure bool, timeout time.Duration) (*client, error) {
@@ -50,7 +51,7 @@ func dial(addr string, useTLS, insecure bool, timeout time.Duration) (*client, e
 	if err != nil {
 		return nil, fmt.Errorf("imap: dial %s: %w", addr, err)
 	}
-	c := &client{conn: conn, br: bufio.NewReaderSize(conn, 64<<10)}
+	c := &client{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), timeout: timeout}
 	if err := c.deadline(timeout); err != nil {
 		return nil, err
 	}
@@ -90,6 +91,9 @@ func (c *client) nextTag() string {
 // command — SEARCH results, FETCH data.
 func (c *client) do(cmd string) ([]string, error) {
 	tag := c.nextTag()
+	if err := c.deadline(c.timeout); err != nil {
+		return nil, err
+	}
 	if _, err := fmt.Fprintf(c.conn, "%s %s\r\n", tag, cmd); err != nil {
 		return nil, fmt.Errorf("imap: write %q: %w", cmd, err)
 	}
@@ -181,6 +185,9 @@ func (c *client) create(mailbox string) error {
 // from the payload rather than computed alongside it.
 func (c *client) appendMessage(mailbox string, body []byte) error {
 	tag := c.nextTag()
+	if err := c.deadline(c.timeout); err != nil {
+		return err
+	}
 	cmd := fmt.Sprintf("%s APPEND %s {%d}\r\n", tag, quoted(mailbox), len(body))
 	if _, err := c.conn.Write([]byte(cmd)); err != nil {
 		return fmt.Errorf("imap: write APPEND: %w", err)
