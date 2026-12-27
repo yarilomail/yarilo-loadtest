@@ -218,7 +218,7 @@ func (d *Driver) step(ctx context.Context, s *session, c *stats.Collector) error
 			return d.run(s, cmdAppend, c)
 		}
 		if held > d.cfg.TargetMessages*2 {
-			return d.run(s, cmdExpunge, c)
+			return d.trim(s, held-d.cfg.TargetMessages, c)
 		}
 	}
 
@@ -310,6 +310,25 @@ func (d *Driver) run(s *session, cmd command, c *stats.Collector) error {
 	// accepted appends and stored nothing answers every command with OK, and
 	// only the count gives it away.
 	return s.checkMismatch()
+}
+
+// trim marks the oldest excess messages \Deleted and expunges them. EXPUNGE
+// alone removes only what is marked, so without the mark a mailbox over the
+// target stays there and the client sends nothing but EXPUNGE.
+func (d *Driver) trim(s *session, excess int, c *stats.Collector) error {
+	k := min(excess, s.view.exists)
+	if k == 0 {
+		// The excess is this client's appends the server has not reported yet.
+		return d.run(s, cmdNoop, c)
+	}
+	t0 := time.Now()
+	lines, err := s.cl.do(fmt.Sprintf(`STORE 1:%d +FLAGS.SILENT (\Deleted)`, k))
+	c.Observe(string(cmdDelete), time.Since(t0), err)
+	if err != nil {
+		return err
+	}
+	s.view.applyUntagged(lines)
+	return d.run(s, cmdExpunge, c)
 }
 
 // rangeCmd bounds a sequence-set command to the newest messages. "1:*" was the

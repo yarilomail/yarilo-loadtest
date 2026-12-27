@@ -97,7 +97,8 @@ cached mailbox view, hibernation — and a generator that reconnects per operati
 measures the login path instead of any of them.
 
 **`-msgs` is a steady state, not a total.** Each client keeps its mailbox near
-that many messages, appending below it and expunging above. Without it the
+that many messages, appending below it and, above twice it, marking the
+oldest excess `\Deleted` and expunging it. Without it the
 mailboxes grow all the way through a run, so the same operation costs more at
 the end than at the start and no two measurements are comparable — with each
 other or with a later run.
