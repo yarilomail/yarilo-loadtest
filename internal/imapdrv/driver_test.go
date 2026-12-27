@@ -32,6 +32,8 @@ type fakeIMAP struct {
 	// that the client's view tracks the server rather than itself.
 	counts     map[string]int
 	dropAppend bool
+	// deleted is the count marked \Deleted per mailbox, removed by EXPUNGE.
+	deleted map[string]int
 	// idleEvents are sent after the "+" of the first IDLE on the first
 	// connection; idleClose then closes that connection.
 	idleEvents []string
@@ -53,7 +55,7 @@ func (f *fakeIMAP) issued(verb string) int {
 }
 
 func newFake() *fakeIMAP {
-	return &fakeIMAP{appended: map[string]int{}, counts: map[string]int{}}
+	return &fakeIMAP{appended: map[string]int{}, counts: map[string]int{}, deleted: map[string]int{}}
 }
 
 func (f *fakeIMAP) serve(t *testing.T) string {
@@ -149,8 +151,23 @@ func (f *fakeIMAP) handle(conn net.Conn) {
 		case "STATUS":
 			fmt.Fprintf(conn, "* STATUS INBOX (MESSAGES 1 UNSEEN 0)\r\n%s OK status\r\n", tag)
 		case "EXPUNGE":
+			f.mu.Lock()
+			n := f.deleted[selected]
+			f.counts[selected] -= n
+			f.deleted[selected] = 0
+			f.mu.Unlock()
+			for range n {
+				fmt.Fprint(conn, "* 1 EXPUNGE\r\n")
+			}
 			fmt.Fprintf(conn, "%s OK expunged\r\n", tag)
 		case "STORE":
+			if strings.Contains(args, "\\Deleted") {
+				var from, to int
+				fmt.Sscanf(args, "%d:%d", &from, &to) //nolint:errcheck
+				f.mu.Lock()
+				f.deleted[selected] = min(max(f.deleted[selected], to-from+1), f.counts[selected])
+				f.mu.Unlock()
+			}
 			fmt.Fprintf(conn, "* 1 FETCH (FLAGS (\\Seen))\r\n%s OK stored\r\n", tag)
 		case "SEARCH":
 			fmt.Fprintf(conn, "* SEARCH 1 2\r\n%s OK searched\r\n", tag)
@@ -307,6 +324,32 @@ func TestClientHoldsTheMailboxNearTheTarget(t *testing.T) {
 	// still choosing APPEND, not the rule failing.
 	if stored > target*3 {
 		t.Errorf("mailbox grew to %d against a %d target — the steady state is not holding", stored, target)
+	}
+}
+
+// A mailbox already over twice the target comes down to it: the excess is
+// marked \Deleted before the EXPUNGE, or the EXPUNGE removes nothing and the
+// client sends nothing else for the rest of the run.
+func TestClientTrimsAMailboxOverTheTarget(t *testing.T) {
+	srv := newFake()
+	srv.counts["Load1"] = 50
+	addr := srv.serve(t)
+	const target = 8
+	d := testDriver(t, addr, imapdrv.Config{
+		Users: []string{"u1@example.com"}, MailboxesPerUser: 1,
+		TargetMessages: target,
+		Profile:        imapdrv.Profile{Noop: 1},
+	})
+	c := stats.New()
+	runFor(t, d, 0, c, 300*time.Millisecond)
+	srv.mu.Lock()
+	stored := srv.counts["Load1"]
+	srv.mu.Unlock()
+	if stored > target*2 {
+		t.Errorf("mailbox holds %d messages against a %d target: the excess was not removed", stored, target)
+	}
+	if n := c.Summary().Commands["NOOP"].Count; n == 0 {
+		t.Error("no NOOP ran: the client did nothing but trim")
 	}
 }
 
