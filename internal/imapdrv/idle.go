@@ -72,7 +72,9 @@ func (d *Driver) RunIdle(ctx context.Context, cfg IdleConfig, col *stats.Collect
 		if err != nil {
 			return err
 		}
-		l = &ledger{base: base}
+		l = newLedger(base)
+		user := d.cfg.Users[0]
+		cfg.Deliver.Count = func() (int, error) { return d.messageCount(user, "INBOX") }
 	}
 	var wg sync.WaitGroup
 	for i := range cfg.Clients {

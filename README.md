@@ -153,7 +153,9 @@ sessions that wait for it. With `-idle-deliver-addr` the run delivers over
 LMTP to the INBOX the IDLE sessions watch, `-idle-deliver-rate` messages a
 second (default 1), one at a time. The deliveries must be the only change to
 the folder, because the message count tells a session which delivery an
-`EXISTS` shows: the run needs one user, `-mailboxes=INBOX` and
+`EXISTS` shows. A failed delivery has no `IDLE seen`: the run counts the
+folder after it and goes on from that count, whether the failure made a
+message or not. The run needs one user, `-mailboxes=INBOX` and
 `-concurrency=0` (no command mix; the IDLE sessions alone run for
 `-duration`).
 
@@ -161,6 +163,7 @@ the folder, because the message count tells a session which delivery an
 |:--|:--|:--|
 | `DELIVER` | one delivery, whole | the delivery failed |
 | `DELIVER late` | a delivery that started more than one interval after its slot | never; the count says the rate was not kept |
+| `DELIVER count` | after a failed delivery, the STATUS that reads how many messages the folder holds; the next delivery's message is the one after it | the folder could not be counted: the deliveries stop, since no later `EXISTS` can be matched |
 | `IDLE seen` | in each session, the time from the end of a delivery (the LMTP reply) to the `EXISTS` that shows its message; 0 when the `EXISTS` came first | never |
 
 Run 20 IDLE sessions on one folder, with two deliveries a second for ten minutes:
