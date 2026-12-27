@@ -65,6 +65,9 @@ var (
 	flagIdle        = flag.Int("idle", 0, "IMAP: clients that each hold a session in IDLE for the run")
 	flagIdleRefresh = flag.Duration("idle-refresh", time.Minute, "IMAP: how often an IDLE client ends its IDLE with DONE and starts another")
 	flagIdleReopen  = flag.Duration("idle-reopen", time.Second, "IMAP: the pause before an IDLE client tries a failed open again")
+	flagIdleDeliver = flag.String("idle-deliver-addr", "", "IMAP: LMTP address to deliver to the IDLE folder from, timing each delivery to its EXISTS (row IDLE seen); needs one user, -mailboxes=INBOX and -concurrency=0")
+	flagIdleRate    = flag.Float64("idle-deliver-rate", 1, "IMAP: deliveries a second to the IDLE folder, with -idle-deliver-addr")
+	flagRate        = flag.Float64("rate", 0, "LMTP: deliveries started a second across all clients; 0 starts the next as soon as a client is free")
 
 	flagRetr = flag.Int("retr", 10, "messages one POP3 session retrieves; 0 surveys without retrieving")
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
@@ -196,6 +199,7 @@ func runLMTP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 		RampUp:          *flagRampUp,
 		StopOnError:     *flagStopOnError,
 		MaxErrorsInARow: *flagMaxErrRow,
+		Rate:            *flagRate,
 	}, c, func(ctx context.Context, id int, c *stats.Collector) error {
 		return d.Deliver(ctx, id, c)
 	})
@@ -392,12 +396,34 @@ func runIMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 	}
 	// IDLE clients hold their sessions while the mix runs, and stop when it
 	// does.
+	idleCfg := imapdrv.IdleConfig{Clients: *flagIdle, Refresh: *flagIdleRefresh, Reopen: *flagIdleReopen}
+	if *flagIdleDeliver != "" {
+		if *flagConcurrency != 0 {
+			fail("-idle-deliver-addr needs -concurrency=0: the deliveries must be the only change to the IDLE folder")
+		}
+		idleCfg.Deliver = &imapdrv.DeliverConfig{
+			Rate: *flagIdleRate,
+			LMTP: lmtp.New(lmtp.Config{
+				Addr: *flagIdleDeliver, Recipients: users[:1], Sender: *flagSender, Timeout: *flagTimeout, Source: src,
+				Corpus: corpus.Spec{MinSize: *flagMinSize, MaxSize: *flagMaxSize, AttachmentRatio: *flagAttachRate, Seed: *flagSeed},
+			}),
+		}
+	}
+	// With no command clients the run is the IDLE sessions alone, for the
+	// run's duration.
+	if *flagConcurrency == 0 {
+		if *flagIdle == 0 || *flagDuration <= 0 {
+			fail("-concurrency=0 needs -idle and -duration")
+		}
+		idleCtx, stop := context.WithTimeout(ctx, *flagDuration)
+		defer stop()
+		c.BindRun(idleCtx)
+		return d.RunIdle(idleCtx, idleCfg, c)
+	}
 	idleCtx, stopIdle := context.WithCancel(ctx)
 	idleDone := make(chan error, 1)
 	go func() {
-		idleDone <- d.RunIdle(idleCtx, imapdrv.IdleConfig{
-			Clients: *flagIdle, Refresh: *flagIdleRefresh, Reopen: *flagIdleReopen,
-		}, c)
+		idleDone <- d.RunIdle(idleCtx, idleCfg, c)
 	}()
 	err = driver.Run(ctx, driver.Options{
 		Addr:            *flagAddr,
