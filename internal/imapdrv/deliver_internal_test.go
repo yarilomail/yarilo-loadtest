@@ -80,3 +80,42 @@ func TestTheDeliveriesKeepTheirRate(t *testing.T) {
 		}
 	}
 }
+
+// endingDeliverer ends the run while its delivery is in flight, then returns
+// what the server answered.
+type endingDeliverer struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (e *endingDeliverer) Deliver(context.Context, int, *stats.Collector) error {
+	e.cancel()
+	return e.err
+}
+
+// A delivery that got its reply as the run ended is in the ledger with its end
+// and in the row DELIVER; one the end of the run cut is in neither.
+func TestTheLastDeliveryOfTheRun(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		delivered int
+	}{
+		{"replied", nil, 1},
+		{"cut", context.Canceled, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &ledger{}
+			col := stats.New()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			deliver(ctx, DeliverConfig{LMTP: &endingDeliverer{cancel: cancel, err: tc.err}, Rate: 20}, l, col)
+			if n := col.Summary().Commands["DELIVER"].Count; n != tc.delivered {
+				t.Errorf("DELIVER %d, want %d", n, tc.delivered)
+			}
+			if tc.delivered == 1 && (len(l.ends) != 1 || l.ends[0].IsZero()) {
+				t.Errorf("the ledger %v, want the delivery with its end", l.ends)
+			}
+		})
+	}
+}

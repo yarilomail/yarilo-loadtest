@@ -84,7 +84,10 @@ func deliver(ctx context.Context, cfg DeliverConfig, l *ledger, col *stats.Colle
 		i := l.start()
 		t0 := time.Now()
 		err := cfg.LMTP.Deliver(ctx, n, col)
-		if ctx.Err() != nil {
+		// A delivery the end of the run cut is no measurement. One that got
+		// its reply as the run ended is: its message is in the folder, and an
+		// EXISTS for it is timed from that reply.
+		if err != nil && ctx.Err() != nil {
 			return
 		}
 		l.end(i, time.Now())
