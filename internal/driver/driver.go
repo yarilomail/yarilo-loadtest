@@ -33,6 +33,11 @@ type Options struct {
 	// again at once, so without it a failing run measures how fast the tool
 	// can fail and loads what it fails against.
 	MaxErrorsInARow int
+	// Rate fixes how many operations start each second across all clients;
+	// zero lets each client start the next as soon as the last ends. A start
+	// that comes later than one interval after its slot counts in the row
+	// "RATE late": the clients could not keep the rate.
+	Rate float64
 }
 
 // Worker is one concurrent client. It is called repeatedly until the run ends;
@@ -69,6 +74,14 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 	// apart at the moment the failure is reported.
 	c.BindRun(runCtx)
 
+	var paced <-chan struct{}
+	if opts.Rate < 0 {
+		return fmt.Errorf("driver: -rate must not be negative")
+	}
+	if opts.Rate > 0 {
+		paced = pace(runCtx, opts.Rate, c)
+	}
+
 	var (
 		wg        sync.WaitGroup
 		mu        sync.Mutex
@@ -102,6 +115,13 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 				iterCount++
 				mu.Unlock()
 
+				if paced != nil {
+					select {
+					case <-paced:
+					case <-runCtx.Done():
+						return
+					}
+				}
 				err := fn(runCtx, id, c)
 				if err == nil {
 					inARow = 0
@@ -142,4 +162,34 @@ func Run(ctx context.Context, opts Options, c *stats.Collector, fn Worker) error
 			stopped, opts.Concurrency, opts.MaxErrorsInARow, firstErr)
 	}
 	return nil
+}
+
+// pace hands out one start per slot of a fixed schedule, rate slots a second,
+// until ctx ends. A slot nobody takes waits for a client; when it is taken
+// more than one interval late, the row "RATE late" counts it.
+func pace(ctx context.Context, rate float64, c *stats.Collector) <-chan struct{} {
+	interval := time.Duration(float64(time.Second) / rate)
+	ch := make(chan struct{})
+	go func() {
+		start := time.Now()
+		for i := 0; ; i++ {
+			slot := start.Add(time.Duration(i) * interval)
+			if wait := time.Until(slot); wait > 0 {
+				select {
+				case <-time.After(wait):
+				case <-ctx.Done():
+					return
+				}
+			}
+			select {
+			case ch <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			if late := time.Since(slot); late > interval {
+				c.Observe("RATE late", late, nil)
+			}
+		}
+	}()
+	return ch
 }

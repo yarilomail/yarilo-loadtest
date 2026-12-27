@@ -148,6 +148,32 @@ A session the server ended is opened again at once; a failed open is tried
 again after `-idle-reopen` (default 1s). So the rows show what a backend restart
 costs a client that only waits for mail.
 
+**Delivery to the IDLE folder** times how fast a new message reaches the
+sessions that wait for it. With `-idle-deliver-addr` the run delivers over
+LMTP to the INBOX the IDLE sessions watch, `-idle-deliver-rate` messages a
+second (default 1), one at a time. The deliveries must be the only change to
+the folder, because the message count tells a session which delivery an
+`EXISTS` shows. A failed delivery has no `IDLE seen`: the run counts the
+folder after it and goes on from that count, whether the failure made a
+message or not. The run needs one user, `-mailboxes=INBOX` and
+`-concurrency=0` (no command mix; the IDLE sessions alone run for
+`-duration`).
+
+| Row | Measures | Error when |
+|:--|:--|:--|
+| `DELIVER` | one delivery, whole | the delivery failed |
+| `DELIVER late` | a delivery that started more than one interval after its slot | never; the count says the rate was not kept |
+| `DELIVER count` | after a failed delivery, the STATUS that reads how many messages the folder holds; the next delivery's message is the one after it | the folder could not be counted: the deliveries stop, since no later `EXISTS` can be matched |
+| `IDLE seen` | in each session, the time from the end of a delivery (the LMTP reply) to the `EXISTS` that shows its message; 0 when the `EXISTS` came first | never |
+
+Run 20 IDLE sessions on one folder, with two deliveries a second for ten minutes:
+
+```sh
+yarilo-loadtest -protocol=imap -addr=imap-login:143 -users=u1@example.test \
+  -password=secret -mailboxes=INBOX -concurrency=0 -idle=20 -duration=10m \
+  -idle-deliver-addr=lmtp-login:24 -idle-deliver-rate=2
+```
+
 ### Corpus
 
 Two sources, for two different questions.
@@ -453,6 +479,9 @@ Kubernetes Job fails without anything parsing the output.
 | `-idle` | 0 | IMAP: clients that each hold a session in IDLE |
 | `-idle-refresh` | 1m | IMAP: how often an IDLE client ends its IDLE with `DONE` and starts another |
 | `-idle-reopen` | 1s | IMAP: the pause before a failed IDLE open is tried again |
+| `-idle-deliver-addr` | — | IMAP: LMTP address to deliver to the IDLE folder from (row `IDLE seen`) |
+| `-idle-deliver-rate` | 1 | IMAP: deliveries a second to the IDLE folder |
+| `-rate` | 0 | LMTP: deliveries started a second across all clients; 0 starts the next when a client is free (row `RATE late` when the clients cannot keep it) |
 | `-window` | 20 | JMAP: messages one `Email/query` returns |
 | `-bodies` | false | JMAP: fetch body values, not metadata alone |
 | `-threads` | false | JMAP: also `Thread/get` the returned threads |

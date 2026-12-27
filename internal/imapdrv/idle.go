@@ -22,6 +22,9 @@ type IdleConfig struct {
 	Refresh time.Duration
 	// Reopen is the pause before a failed open is tried again.
 	Reopen time.Duration
+	// Deliver, when set, delivers to the folder the sessions watch and times
+	// each delivery to its EXISTS.
+	Deliver *DeliverConfig
 }
 
 var (
@@ -36,6 +39,12 @@ var (
 //	IDLE done    DONE up to its tagged OK
 //	IDLE count   each EXISTS; an error when it is below the count the
 //	             session holds, with no EXPUNGE to explain it
+//	IDLE seen    with Deliver: for each delivered message, the time from
+//	             the end of its delivery to the EXISTS that shows it, in
+//	             each session
+//
+// With Deliver the sessions watch one folder of one user, and the run's
+// deliveries are the only change to it (DELIVER and DELIVER late rows).
 //
 // A dropped session is opened again at once, as a client does.
 func (d *Driver) RunIdle(ctx context.Context, cfg IdleConfig, col *stats.Collector) error {
@@ -51,15 +60,34 @@ func (d *Driver) RunIdle(ctx context.Context, cfg IdleConfig, col *stats.Collect
 	if cfg.Reopen <= 0 {
 		return fmt.Errorf("imap idle: -idle-reopen must be positive")
 	}
+	var l *ledger
+	if cfg.Deliver != nil {
+		if cfg.Deliver.Rate <= 0 {
+			return fmt.Errorf("imap idle: -idle-deliver-rate must be positive")
+		}
+		if len(d.cfg.Users) != 1 || len(d.mailboxes) != 1 || d.mailboxes[0] != "INBOX" {
+			return fmt.Errorf("imap idle: delivering needs one user and -mailboxes=INBOX, the folder LMTP delivers to")
+		}
+		base, err := d.messageCount(d.cfg.Users[0], "INBOX")
+		if err != nil {
+			return err
+		}
+		l = newLedger(base)
+		user := d.cfg.Users[0]
+		cfg.Deliver.Count = func() (int, error) { return d.messageCount(user, "INBOX") }
+	}
 	var wg sync.WaitGroup
 	for i := range cfg.Clients {
-		wg.Go(func() { d.holdIdle(ctx, i, cfg, col) })
+		wg.Go(func() { d.holdIdle(ctx, i, cfg, l, col) })
+	}
+	if l != nil {
+		wg.Go(func() { deliver(ctx, *cfg.Deliver, l, col) })
 	}
 	wg.Wait()
 	return nil
 }
 
-func (d *Driver) holdIdle(ctx context.Context, id int, cfg IdleConfig, col *stats.Collector) {
+func (d *Driver) holdIdle(ctx context.Context, id int, cfg IdleConfig, l *ledger, col *stats.Collector) {
 	user := d.cfg.Users[id%len(d.cfg.Users)]
 	mbox := d.mailboxes[id%len(d.mailboxes)]
 	for ctx.Err() == nil {
@@ -73,7 +101,7 @@ func (d *Driver) holdIdle(ctx context.Context, id int, cfg IdleConfig, col *stat
 			continue
 		}
 		start := time.Now()
-		err = idle(ctx, cl, count, cfg.Refresh, col)
+		err = idle(ctx, cl, count, cfg.Refresh, l, col)
 		cl.close()
 		if ctx.Err() != nil {
 			return
@@ -148,11 +176,11 @@ func (c *client) endIdle(timeout time.Duration) ([]string, error) {
 
 // idle reads the session until the server ends it or ctx does; every refresh
 // it ends the IDLE with DONE and starts another.
-func idle(ctx context.Context, cl *client, count int, refresh time.Duration, col *stats.Collector) error {
+func idle(ctx context.Context, cl *client, count int, refresh time.Duration, l *ledger, col *stats.Collector) error {
 	stop := context.AfterFunc(ctx, func() { _ = cl.conn.SetReadDeadline(time.Now()) })
 	defer stop()
 	timeout := cl.timeout
-	tr := tracker{count: count, col: col}
+	tr := tracker{count: count, col: col, ledger: l}
 	var partial string
 	next := time.Now().Add(refresh)
 	for {
@@ -203,8 +231,9 @@ func idle(ctx context.Context, cl *client, count int, refresh time.Duration, col
 // tracker holds the count an IDLE session has been told, and checks each
 // EXISTS against it.
 type tracker struct {
-	count int
-	col   *stats.Collector
+	count  int
+	col    *stats.Collector
+	ledger *ledger
 }
 
 func (t *tracker) apply(lines []string) {
@@ -220,6 +249,14 @@ func (t *tracker) apply(lines []string) {
 				err = fmt.Errorf("%w: %d after %d", errIdleShrank, n, t.count)
 			}
 			t.col.Observe("IDLE count", 0, err)
+			if t.ledger != nil {
+				at := time.Now()
+				for k := t.count + 1; k <= n; k++ {
+					if d, ok := t.ledger.seen(k, at); ok {
+						t.col.Observe("IDLE seen", d, nil)
+					}
+				}
+			}
 			t.count = n
 		case strings.HasPrefix(rest, "EXPUNGE"):
 			if t.count > 0 {
