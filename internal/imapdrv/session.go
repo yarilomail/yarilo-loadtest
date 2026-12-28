@@ -35,14 +35,22 @@ type view struct {
 	// yet, and would call every healthy run a failure.
 	baseline int
 	appended int
+	// expunges counts the EXPUNGE lines taken off baseline since the last
+	// stated count, for the line that reports a count under the floor.
+	expunges int
 	// mismatch is set when a report contradicts what this client put there.
 	mismatch error
 }
+
+// replyShapeMax bounds the untagged lines a mismatch names, so one FETCH of a
+// large window does not make the log line as long as the reply.
+const replyShapeMax = 32
 
 // applyUntagged folds untagged responses into the view. EXISTS and EXPUNGE are
 // the two that move the count; the rest are data the caller may want but the
 // view does not.
 func (v *view) applyUntagged(lines []string) {
+	hadMismatch := v.mismatch != nil
 	for _, line := range lines {
 		num, rest, ok := splitNum(line)
 		if !ok {
@@ -61,8 +69,35 @@ func (v *view) applyUntagged(lines []string) {
 			if v.baseline > 0 {
 				v.baseline--
 			}
+			v.expunges++
 		}
 	}
+	if !hadMismatch && v.mismatch != nil {
+		v.mismatch = fmt.Errorf("%w; the reply carried: %s", v.mismatch, replyShape(lines))
+	}
+}
+
+// replyShape names each untagged line by its number and keyword only ("107
+// EXISTS", "3 FETCH", "SEARCH"), never message data.
+func replyShape(lines []string) string {
+	parts := make([]string, 0, min(len(lines), replyShapeMax)+1)
+	for i, line := range lines {
+		if i == replyShapeMax {
+			parts = append(parts, fmt.Sprintf("and %d more", len(lines)-i))
+			break
+		}
+		if num, rest, ok := splitNum(line); ok {
+			kw, _, _ := strings.Cut(rest, " ")
+			parts = append(parts, strconv.Itoa(num)+" "+kw)
+			continue
+		}
+		kw, _, _ := strings.Cut(line, " ")
+		parts = append(parts, kw)
+	}
+	if len(parts) == 0 {
+		return "no untagged lines"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // report takes a server-stated message count and checks it against what this
@@ -74,12 +109,13 @@ func (v *view) applyUntagged(lines []string) {
 // answers OK to everything, and only the count gives it away.
 func (v *view) report(n int) {
 	if n < v.baseline+v.appended {
-		v.mismatch = fmt.Errorf("imap: %s reports %d messages, this client added %d to the %d it last saw",
-			v.mailbox, n, v.appended, v.baseline)
+		v.mismatch = fmt.Errorf("imap: %s reports %d messages, this client added %d to the %d it last saw, after %d EXPUNGE since the last count",
+			v.mailbox, n, v.appended, v.baseline, v.expunges)
 	}
 	v.exists = n
 	v.baseline = n
 	v.appended = 0
+	v.expunges = 0
 }
 
 // splitNum parses "12 EXISTS" into (12, "EXISTS").

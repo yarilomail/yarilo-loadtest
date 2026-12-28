@@ -52,7 +52,8 @@ var (
 	flagSeed       = flag.Int64("seed", 0, "corpus seed; the same seed generates the same mail")
 
 	flagUsers      = flag.String("users", "", "comma-separated IMAP users, or user<N>@domain:count to expand count addresses from N")
-	flagPassword   = flag.String("password", "", "password for every user")
+	flagPassword   = flag.String("password", "", "password for every user; a job gives it by -password-env, so it stays off the command line")
+	flagPassEnv    = flag.String("password-env", "", "name of the environment variable that holds the password for every user, instead of -password")
 	flagTLS        = flag.Bool("tls", false, "connect with implicit TLS (IMAPS)")
 	flagInsecure   = flag.Bool("insecure", false, "skip TLS certificate verification")
 	flagMailboxes  = flag.String("mailboxes", "", "comma-separated mailbox names per user")
@@ -112,6 +113,11 @@ func main() {
 	if *flagAddr == "" {
 		fail("-addr is required")
 	}
+	pw, perr := resolvePassword(*flagPassword, *flagPassEnv, os.LookupEnv)
+	if perr != nil {
+		fail("%v", perr)
+	}
+	password = pw
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -220,7 +226,7 @@ func runPOP3(ctx context.Context, c *stats.Collector) error {
 	d, err := pop3drv.New(pop3drv.Config{
 		Addr:               *flagAddr,
 		Users:              users,
-		Password:           *flagPassword,
+		Password:           password,
 		TLS:                *flagTLS,
 		Insecure:           *flagInsecure,
 		Timeout:            *flagTimeout,
@@ -278,7 +284,7 @@ func runJMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 	d, err := jmapdrv.New(jmapdrv.Config{
 		BaseURL:         base,
 		Users:           users,
-		Password:        *flagPassword,
+		Password:        password,
 		Insecure:        *flagInsecure,
 		Timeout:         *flagTimeout,
 		Window:          *flagWindow,
@@ -365,7 +371,7 @@ func runIMAP(ctx context.Context, c *stats.Collector, src corpus.Source) error {
 	d, err := imapdrv.New(imapdrv.Config{
 		Addr:             *flagAddr,
 		Users:            users,
-		Password:         *flagPassword,
+		Password:         password,
 		TLS:              *flagTLS,
 		Insecure:         *flagInsecure,
 		Timeout:          *flagTimeout,
@@ -526,6 +532,28 @@ func splitCount(s string) (addr string, count int, ok bool) {
 		return "", 0, false
 	}
 	return s[:idx], n, true
+}
+
+// password is the one every user logs in with, from -password or -password-env.
+var password string
+
+// resolvePassword takes the password from the flag or from the variable the
+// other flag names; both at once is refused, so a run has one source (#65).
+func resolvePassword(flagValue, envName string, lookup func(string) (string, bool)) (string, error) {
+	if envName == "" {
+		return flagValue, nil
+	}
+	if flagValue != "" {
+		return "", fmt.Errorf("-password and -password-env are both set; give one")
+	}
+	v, ok := lookup(envName)
+	if !ok {
+		return "", fmt.Errorf("-password-env: %s is not set", envName)
+	}
+	if v == "" {
+		return "", fmt.Errorf("-password-env: %s is empty", envName)
+	}
+	return v, nil
 }
 
 func levelFromEnv() slog.Level {
