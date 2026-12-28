@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yarilomail/yarilo-loadtest/internal/conncut"
 	"github.com/yarilomail/yarilo-loadtest/internal/stats"
 )
 
@@ -142,6 +143,8 @@ func (d *Driver) Session(ctx context.Context, _ int, c *stats.Collector) error {
 type client struct {
 	conn net.Conn
 	br   *bufio.Reader
+	cut  *conncut.Cut
+	stop func() bool
 }
 
 func dial(ctx context.Context, cfg Config) (*client, error) {
@@ -167,15 +170,14 @@ func dial(ctx context.Context, cfg Config) (*client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pop3: dial %s: %w", cfg.Addr, err)
 	}
-	deadline := time.Now().Add(cfg.Timeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-	return &client{conn: conn, br: bufio.NewReaderSize(conn, 64<<10)}, nil
+	cut, stop := conncut.Watch(ctx, conn, cfg.Timeout)
+	return &client{conn: conn, br: bufio.NewReaderSize(conn, 64<<10), cut: cut, stop: stop}, nil
 }
 
-func (c *client) close() { c.conn.Close() } //nolint:errcheck
+func (c *client) close() {
+	c.stop()
+	c.conn.Close() //nolint:errcheck
+}
 
 // greeting reads the banner. Anything but +OK means the server will not serve
 // this connection, and saying so beats failing on the next command with an
@@ -253,9 +255,21 @@ func (c *client) multiline(col *stats.Collector, name, line string) (int, error)
 	return n, err
 }
 
+// shown is a command as an error may print it: PASS is named without its
+// argument, the password.
+func shown(line string) string {
+	if verb, _, _ := strings.Cut(line, " "); strings.EqualFold(verb, "PASS") {
+		return "PASS"
+	}
+	return line
+}
+
 func (c *client) send(line string) error {
+	if err := c.cut.Arm(); err != nil {
+		return fmt.Errorf("pop3: %q: %w", shown(line), err)
+	}
 	if _, err := c.conn.Write([]byte(line + "\r\n")); err != nil {
-		return fmt.Errorf("pop3: write %q: %w", line, err)
+		return fmt.Errorf("pop3: write %q: %w", shown(line), err)
 	}
 	return nil
 }

@@ -27,6 +27,8 @@ type fakePOP3 struct {
 	body string
 	// rejectPass answers -ERR to PASS, the way a server refuses an account.
 	rejectPass bool
+	// retrDelay holds the RETR reply back.
+	retrDelay time.Duration
 }
 
 func newFake() *fakePOP3 {
@@ -97,7 +99,7 @@ func (f *fakePOP3) handle(conn net.Conn) {
 			if verb == "USER" {
 				f.users = append(f.users, rest)
 			}
-			count, body, reject := f.count, f.body, f.rejectPass
+			count, body, reject, delay := f.count, f.body, f.rejectPass, f.retrDelay
 			f.mu.Unlock()
 
 			switch verb {
@@ -118,6 +120,7 @@ func (f *fakePOP3) handle(conn net.Conn) {
 				}
 				fmt.Fprint(conn, ".\r\n")
 			case "RETR":
+				time.Sleep(delay)
 				fmt.Fprintf(conn, "+OK %d octets\r\n%s.\r\n", len(body), body)
 			case "DELE":
 				fmt.Fprint(conn, "+OK deleted\r\n")
@@ -323,5 +326,44 @@ func TestRejectedLoginIsReported(t *testing.T) {
 func TestNewRejectsAnEmptyUserSet(t *testing.T) {
 	if _, err := pop3drv.New(pop3drv.Config{}); err == nil {
 		t.Error("a run with no users was accepted; it would connect and have nobody to log in as")
+	}
+}
+
+// earlyDeadline reports a deadline that has passed while its context is not
+// done yet: the instant at the end of a run when a connection deadline taken
+// from the run fires before the run's context is marked done (#63).
+type earlyDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (e earlyDeadline) Deadline() (time.Time, bool) { return e.at, true }
+
+// A session the end of the run cuts is a cancelled operation, not an error
+// (#63). A server that does not answer within -timeout is still an error.
+func TestTheEndOfTheRunCutsASessionWithoutAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		timeout           time.Duration
+		errors, cancelled int
+	}{
+		{name: "cut by the end of the run", timeout: 5 * time.Second, errors: 0, cancelled: 1},
+		{name: "no reply within -timeout", timeout: 100 * time.Millisecond, errors: 1, cancelled: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakePOP3{count: 1, body: "x\r\n", retrDelay: 3 * time.Second}
+			addr := srv.serve(t)
+			d := testDriver(t, addr, pop3drv.Config{Users: []string{"u1@example.com"}, MessagesPerSession: 1, Timeout: tc.timeout})
+			run, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			defer cancel()
+			c := stats.New()
+			c.BindRun(run)
+			_ = d.Session(earlyDeadline{run, time.Now().Add(50 * time.Millisecond)}, 0, c)
+			retr := c.Summary().Commands["RETR"]
+			if retr.Errors != tc.errors || retr.Cancelled != tc.cancelled || c.Summary().Errors != tc.errors {
+				t.Errorf("RETR errors %d cancelled %d (run errors %d, first %q), want errors %d cancelled %d",
+					retr.Errors, retr.Cancelled, c.Summary().Errors, retr.FirstError, tc.errors, tc.cancelled)
+			}
+		})
 	}
 }
