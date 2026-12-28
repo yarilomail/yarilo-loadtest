@@ -504,7 +504,8 @@ Kubernetes Job fails without anything parsing the output.
 | `-attachment-ratio` | 0 | fraction carrying a base64 attachment |
 | `-seed` | time-based | corpus seed; one seed generates one corpus |
 | `-users` | — | IMAP users, list or `user@domain:N` |
-| `-password` | — | password for every user |
+| `-password` | — | password for every user, for a run by hand |
+| `-password-env` | — | name of the environment variable that holds the password; a job uses this, so the password is not in the process arguments. Not with `-password` |
 | `-tls` / `-insecure` | false | implicit TLS; skip certificate verification |
 | `-idle` | 0 | IMAP: clients that each hold a session in IDLE |
 | `-idle-refresh` | 1m | IMAP: how often an IDLE client ends its IDLE with `DONE` and starts another |
