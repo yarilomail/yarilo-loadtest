@@ -429,3 +429,46 @@ func TestReplayedMessageArrivesByteForByte(t *testing.T) {
 		}
 	}
 }
+
+// earlyDeadline reports a deadline that has passed while its context is not
+// done yet: the instant at the end of a run when a connection deadline taken
+// from the run fires before the run's context is marked done (#63).
+type earlyDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (e earlyDeadline) Deadline() (time.Time, bool) { return e.at, true }
+
+// A delivery the end of the run cuts is a cancelled operation, not an error:
+// one such delivery failed a whole job with exit 1 (#63). A server that does
+// not answer within -timeout is still an error.
+func TestTheEndOfTheRunCutsADeliveryWithoutAnError(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		timeout           time.Duration
+		errors, cancelled int
+	}{
+		{name: "cut by the end of the run", timeout: 5 * time.Second, errors: 0, cancelled: 1},
+		{name: "no reply within -timeout", timeout: 100 * time.Millisecond, errors: 1, cancelled: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &fakeLMTP{bodyDelay: 3 * time.Second}
+			addr := srv.serve(t)
+			d := lmtp.New(lmtp.Config{
+				Addr: addr, Recipients: []string{"u1@example.com"}, Sender: "s@example.com",
+				Corpus: corpus.Spec{MinSize: 1024, MaxSize: 1024, Seed: 1}, Timeout: tc.timeout,
+			})
+			run, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			defer cancel()
+			c := stats.New()
+			c.BindRun(run)
+			_ = d.Deliver(earlyDeadline{run, time.Now().Add(50 * time.Millisecond)}, 0, c)
+			body := c.Summary().Commands["BODY"]
+			if body.Errors != tc.errors || body.Cancelled != tc.cancelled || c.Summary().Errors != tc.errors {
+				t.Errorf("BODY errors %d cancelled %d (run errors %d, first %q), want errors %d cancelled %d",
+					body.Errors, body.Cancelled, c.Summary().Errors, body.FirstError, tc.errors, tc.cancelled)
+			}
+		})
+	}
+}

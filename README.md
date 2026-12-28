@@ -493,7 +493,7 @@ Kubernetes Job fails without anything parsing the output.
 | `-ramp-up` | 2s | spread client starts over this window |
 | `-stop-on-error` | false | end at the first protocol error |
 | `-max-errors-in-row` | 0 | stop a client after this many failed operations in a row, and exit non-zero; 0 never stops one |
-| `-timeout` | 30s | per-command timeout |
+| `-timeout` | 30s | per-command timeout; a command the end of the run cuts counts as cancelled, not as an error |
 | `-recipients` | — | LMTP recipients, list or `user@domain:N` |
 | `-sender` | `loadtest@yarilo.invalid` | envelope sender |
 | `-recipients-per-message` | 1 | `RCPT TO` lines per delivery |

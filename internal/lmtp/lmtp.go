@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yarilomail/yarilo-loadtest/internal/conncut"
 	"github.com/yarilomail/yarilo-loadtest/internal/corpus"
 	"github.com/yarilomail/yarilo-loadtest/internal/stats"
 )
@@ -78,12 +79,9 @@ func (d *Driver) Deliver(ctx context.Context, _ int, c *stats.Collector) error {
 	}
 	defer conn.Close() //nolint:errcheck
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(d.cfg.Timeout))
-	}
-	s := &session{conn: conn, br: bufio.NewReader(conn), c: c}
+	cut, stop := conncut.Watch(ctx, conn, d.cfg.Timeout)
+	defer stop()
+	s := &session{conn: conn, br: bufio.NewReader(conn), c: c, cut: cut}
 
 	if err := s.expect("greeting", "220"); err != nil {
 		return err
@@ -197,6 +195,7 @@ type session struct {
 	conn net.Conn
 	br   *bufio.Reader
 	c    *stats.Collector
+	cut  *conncut.Cut
 }
 
 func (s *session) cmd(name, line, wantPrefix string) error {
@@ -210,6 +209,9 @@ func (s *session) cmd(name, line, wantPrefix string) error {
 }
 
 func (s *session) send(line string) error {
+	if err := s.cut.Arm(); err != nil {
+		return fmt.Errorf("lmtp: %q: %w", line, err)
+	}
 	if _, err := s.conn.Write([]byte(line + "\r\n")); err != nil {
 		return fmt.Errorf("lmtp: write %q: %w", line, err)
 	}
@@ -248,6 +250,9 @@ func (s *session) readReply(wantPrefix string) error {
 
 // body writes the message and reads one reply per recipient.
 func (s *session) body(msg []byte, recipients int) error {
+	if err := s.cut.Arm(); err != nil {
+		return fmt.Errorf("lmtp: body: %w", err)
+	}
 	if _, err := s.conn.Write(stuffDots(msg)); err != nil {
 		return fmt.Errorf("lmtp: write body: %w", err)
 	}
