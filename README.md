@@ -115,7 +115,10 @@ against the server's `EXISTS` whenever the server reports one. A server that
 acknowledges every APPEND and stores nothing answers `OK` to everything — only
 the count gives it away. The comparison is a floor, since these mailboxes are
 shared: more messages than expected is unremarkable, fewer cannot be explained
-by another client.
+by another client. Each `EXPUNGE` line lowers the floor by one. When a count is
+under the floor, the error gives the number of `EXPUNGE` lines since the last
+stated count and the untagged lines of the reply that carried it, by number and
+keyword only (`107 EXISTS`, `4 FETCH`), never message data.
 
 **The mailbox set is configurable** — named (`-mailboxes=INBOX,Archive,Work`) or
 generated (`-mailboxes-per-user=10` → `Load1 … Load10`), created before the
