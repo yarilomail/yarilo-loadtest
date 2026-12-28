@@ -255,12 +255,21 @@ func (c *client) multiline(col *stats.Collector, name, line string) (int, error)
 	return n, err
 }
 
+// shown is a command as an error may print it: PASS is named without its
+// argument, the password.
+func shown(line string) string {
+	if verb, _, _ := strings.Cut(line, " "); strings.EqualFold(verb, "PASS") {
+		return "PASS"
+	}
+	return line
+}
+
 func (c *client) send(line string) error {
 	if err := c.cut.Arm(); err != nil {
-		return fmt.Errorf("pop3: %q: %w", line, err)
+		return fmt.Errorf("pop3: %q: %w", shown(line), err)
 	}
 	if _, err := c.conn.Write([]byte(line + "\r\n")); err != nil {
-		return fmt.Errorf("pop3: write %q: %w", line, err)
+		return fmt.Errorf("pop3: write %q: %w", shown(line), err)
 	}
 	return nil
 }

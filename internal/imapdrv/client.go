@@ -88,6 +88,15 @@ func (c *client) nextTag() string {
 	return fmt.Sprintf("a%03d", c.tag.Add(1))
 }
 
+// shown is a command as an error may print it: LOGIN is named without its
+// arguments, which hold the password.
+func shown(cmd string) string {
+	if verb, _, _ := strings.Cut(cmd, " "); strings.EqualFold(verb, "LOGIN") {
+		return "LOGIN"
+	}
+	return cmd
+}
+
 // do sends one command and consumes responses until its tagged completion.
 // Untagged lines are returned, because some of them are the point of the
 // command — SEARCH results, FETCH data.
@@ -97,9 +106,9 @@ func (c *client) do(cmd string) ([]string, error) {
 		return nil, err
 	}
 	if _, err := fmt.Fprintf(c.conn, "%s %s\r\n", tag, cmd); err != nil {
-		return nil, fmt.Errorf("imap: write %q: %w", cmd, err)
+		return nil, fmt.Errorf("imap: write %q: %w", shown(cmd), err)
 	}
-	return c.readUntilTagged(tag, cmd)
+	return c.readUntilTagged(tag, shown(cmd))
 }
 
 func (c *client) readUntilTagged(tag, cmd string) ([]string, error) {
