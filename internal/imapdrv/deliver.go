@@ -103,7 +103,7 @@ func deliver(ctx context.Context, cfg DeliverConfig, l *ledger, col *stats.Colle
 			return
 		}
 		if late := time.Since(slot); late > interval {
-			col.Observe("DELIVER late", late, nil)
+			col.Late("DELIVER late", slot, late)
 		}
 		k := l.start()
 		t0 := time.Now()

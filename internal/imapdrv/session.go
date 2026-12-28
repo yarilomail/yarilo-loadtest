@@ -109,6 +109,9 @@ type session struct {
 	view  view
 	// commands is this session's own count, for the per-second table.
 	commands int
+	// last is the command the session sent last, for the line that says why
+	// it was dropped.
+	last string
 }
 
 func (s *session) selected() bool { return s.state == stateSelected }

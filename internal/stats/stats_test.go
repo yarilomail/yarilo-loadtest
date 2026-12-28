@@ -3,7 +3,10 @@ package stats
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -92,5 +95,55 @@ func TestCleanRunReportsNoSampleError(t *testing.T) {
 	s.WriteTable(&buf)
 	if strings.Contains(buf.String(), "first error:") {
 		t.Errorf("a clean run printed an error line:\n%s", buf.String())
+	}
+}
+
+// A late start is counted in the bucket of its planned time, not of the moment
+// it was taken: the report puts the count on the clock of a pod delete.
+func TestLateStartsCountByTheirPlannedTime(t *testing.T) {
+	cases := []struct {
+		name    string
+		planned []time.Duration // after the start of the run
+		want    []int
+	}{
+		{name: "two buckets apart", planned: []time.Duration{time.Second, 25 * time.Second}, want: []int{1, 0, 1}},
+		{name: "same bucket", planned: []time.Duration{11 * time.Second, 19 * time.Second}, want: []int{0, 2}},
+		{name: "planned before the start", planned: []time.Duration{-time.Second}, want: []int{1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			defer slog.SetDefault(old)
+			c := New()
+			for _, p := range tc.planned {
+				c.Late("RATE late", c.start.Add(p), 3*time.Second)
+			}
+			s := c.Summary()
+			if got := s.Late["RATE late"]; fmt.Sprint(got) != fmt.Sprint(tc.want) || s.LateBucketSeconds != 10 {
+				t.Errorf("late = %v per %d s, want %v per 10 s", got, s.LateBucketSeconds, tc.want)
+			}
+			if n := s.Commands["RATE late"].Count; n != len(tc.planned) {
+				t.Errorf("RATE late row = %d, want %d", n, len(tc.planned))
+			}
+			first := strings.SplitN(buf.String(), "\n", 2)[0]
+			var l map[string]any
+			if err := json.Unmarshal([]byte(first), &l); err != nil {
+				t.Fatal(err)
+			}
+			want := c.start.Add(tc.planned[0]).UTC().Format(time.RFC3339Nano)
+			if l["row"] != "RATE late" || l["planned"] != want || l["delay_ms"] != 3000.0 {
+				t.Errorf("line = %v, want row, planned %s, delay_ms 3000", l, want)
+			}
+		})
+	}
+}
+
+// A run with no late start has no Late map, so a reader does not mistake an
+// empty schedule for a kept one.
+func TestNoLateStartNoLateCounts(t *testing.T) {
+	if s := New().Summary(); s.Late != nil {
+		t.Errorf("late = %v, want none", s.Late)
 	}
 }

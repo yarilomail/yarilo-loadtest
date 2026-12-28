@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -26,7 +27,13 @@ type Collector struct {
 	// it — a clean run must report zero errors however many clients were in
 	// flight when the clock ran out.
 	run context.Context
+	// late counts late starts per row and per LateBucket of the run, by the
+	// planned start.
+	late map[string][]int
 }
+
+// LateBucket is the width of one count in Summary.Late.
+const LateBucket = 10 * time.Second
 
 type command struct {
 	// cancelled counts operations cut off when the run ended. They are not
@@ -49,7 +56,25 @@ type command struct {
 }
 
 func New() *Collector {
-	return &Collector{cmds: make(map[string]*command), start: time.Now()}
+	return &Collector{cmds: make(map[string]*command), start: time.Now(), late: make(map[string][]int)}
+}
+
+// Late records a start that came late against a fixed schedule: the row gets
+// the delay, the summary counts it in the bucket of its planned time, and a log
+// line gives both, so a run can be read on the clock of another one.
+func (c *Collector) Late(row string, planned time.Time, delay time.Duration) {
+	c.Observe(row, delay, nil)
+	c.mu.Lock()
+	i := max(int(planned.Sub(c.start)/LateBucket), 0)
+	b := c.late[row]
+	for len(b) <= i {
+		b = append(b, 0)
+	}
+	b[i]++
+	c.late[row] = b
+	c.mu.Unlock()
+	slog.Info("loadtest: late start", "row", row,
+		"planned", planned.UTC().Format(time.RFC3339Nano), "delay_ms", ms(delay))
 }
 
 // BindRun gives the collector the context that bounds the run, so a failure can
@@ -100,12 +125,19 @@ func (c *Collector) Observe(name string, d time.Duration, err error) {
 
 // Summary is the machine-readable form. A job gates on Errors.
 type Summary struct {
+	// StartedAt is when the run began; Late buckets count from it.
+	StartedAt       time.Time          `json:"startedAt"`
 	DurationSeconds float64            `json:"durationSeconds"`
 	Commands        map[string]CmdStat `json:"commands"`
 	Errors          int                `json:"errors"`
 	// Cancelled counts operations the run cut off at its own deadline. A clean
 	// run has some of these — roughly one per client — and zero errors.
 	Cancelled int `json:"cancelled"`
+	// LateBucketSeconds is the width of one count in Late.
+	LateBucketSeconds int `json:"lateBucketSeconds"`
+	// Late gives, for each row of late starts, the count per bucket of the
+	// run by the planned start: element i covers StartedAt+i*width onwards.
+	Late map[string][]int `json:"late,omitempty"`
 }
 
 // CmdStat is one command's outcome. Percentiles rather than a mean alone: a
@@ -132,7 +164,18 @@ func (c *Collector) Summary() Summary {
 	if elapsed <= 0 {
 		elapsed = 1
 	}
-	out := Summary{DurationSeconds: elapsed, Commands: make(map[string]CmdStat, len(c.cmds))}
+	out := Summary{
+		StartedAt:         c.start.UTC(),
+		DurationSeconds:   elapsed,
+		Commands:          make(map[string]CmdStat, len(c.cmds)),
+		LateBucketSeconds: int(LateBucket / time.Second),
+	}
+	for row, b := range c.late {
+		if out.Late == nil {
+			out.Late = make(map[string][]int, len(c.late))
+		}
+		out.Late[row] = append([]int(nil), b...)
+	}
 	for name, cmd := range c.cmds {
 		sorted := append([]time.Duration(nil), cmd.samples...)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })

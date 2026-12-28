@@ -569,3 +569,48 @@ func TestASessionOutlivesTheCommandTimeout(t *testing.T) {
 		t.Errorf("errors = %d, first NOOP error %q", s.Errors, s.Commands["NOOP"].FirstError)
 	}
 }
+
+// A client that loses its session says which command it lost it on and why:
+// a stand run must tell a resumed session from one that logged in again.
+func TestADroppedSessionSaysWhy(t *testing.T) {
+	cases := []struct {
+		name     string
+		drop     bool
+		wantLine bool
+	}{
+		{name: "kept session", drop: false, wantLine: false},
+		{name: "server dropped the mail", drop: true, wantLine: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := logLines(t)
+			srv := newFake()
+			srv.dropAppend = tc.drop
+			addr := srv.serve(t)
+			d := testDriver(t, addr, imapdrv.Config{
+				Users: []string{"u1@example.com"}, MailboxesPerUser: 1,
+				TargetMessages: 3,
+				Profile:        imapdrv.Profile{Append: 1, Noop: 1},
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			_ = d.RunClient(ctx, 4, stats.New())
+			got := lines("imap: session dropped")
+			if !tc.wantLine {
+				if len(got) != 0 {
+					t.Errorf("a kept session logged a drop: %v", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("drop lines = %v, want one", got)
+			}
+			l := got[0]
+			cmd, _ := l["command"].(string)
+			if l["client"] != 4.0 || l["user"] != "u1@example.com" || (cmd != "APPEND" && cmd != "NOOP") ||
+				!strings.Contains(fmt.Sprint(l["err"]), "this client added") || l["at"] == nil {
+				t.Errorf("drop line = %v, want client 4, the user, the APPEND or NOOP it failed on, the mismatch and a time", l)
+			}
+		})
+	}
+}

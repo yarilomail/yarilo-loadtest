@@ -3,6 +3,7 @@ package imapdrv
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -142,6 +143,9 @@ func (d *Driver) RunClient(ctx context.Context, id int, c *stats.Collector) erro
 	for ctx.Err() == nil {
 		if s.state == stateDisconnected {
 			if err := d.connect(ctx, s, id, c); err != nil {
+				if ctx.Err() == nil {
+					dropped(id, s, err)
+				}
 				return err
 			}
 		}
@@ -158,10 +162,18 @@ func (d *Driver) RunClient(ctx context.Context, id int, c *stats.Collector) erro
 			if ctx.Err() != nil {
 				return nil
 			}
+			dropped(id, s, err)
 			return err
 		}
 	}
 	return nil
+}
+
+// dropped logs why a client lost its session: the next call of RunClient logs
+// in again.
+func dropped(id int, s *session, err error) {
+	slog.Info("imap: session dropped, the client logs in again", "client", id, "user", s.user,
+		"command", s.last, "err", err.Error(), "at", time.Now().UTC().Format(time.RFC3339Nano))
 }
 
 func (d *Driver) connect(ctx context.Context, s *session, id int, c *stats.Collector) error {
@@ -171,6 +183,7 @@ func (d *Driver) connect(ctx context.Context, s *session, id int, c *stats.Colle
 	// mailbox rotation within the session.
 	s.user = d.cfg.Users[id%len(d.cfg.Users)]
 
+	s.last = "connect"
 	t0 := time.Now()
 	cl, err := dial(d.cfg.Addr, d.cfg.TLS, d.cfg.Insecure, d.cfg.Timeout)
 	c.Observe("connect", time.Since(t0), err)
@@ -179,6 +192,7 @@ func (d *Driver) connect(ctx context.Context, s *session, id int, c *stats.Colle
 	}
 	s.cl = cl
 
+	s.last = "LOGIN"
 	t0 = time.Now()
 	err = cl.login(s.user, d.cfg.Password)
 	c.Observe("LOGIN", time.Since(t0), err)
@@ -235,6 +249,7 @@ func (d *Driver) step(ctx context.Context, s *session, c *stats.Collector) error
 
 func (d *Driver) doSelect(s *session, n uint64, c *stats.Collector) error {
 	mbox := d.mailboxes[int(n)%len(d.mailboxes)]
+	s.last = string(cmdSelect)
 	t0 := time.Now()
 	lines, err := s.cl.do("SELECT " + quoted(mbox))
 	c.Observe(string(cmdSelect), time.Since(t0), err)
@@ -250,6 +265,7 @@ func (d *Driver) doSelect(s *session, n uint64, c *stats.Collector) error {
 // run issues one command and folds its untagged responses into the client's
 // view of the mailbox.
 func (d *Driver) run(s *session, cmd command, c *stats.Collector) error {
+	s.last = string(cmd)
 	t0 := time.Now()
 	var (
 		lines []string
@@ -321,6 +337,7 @@ func (d *Driver) trim(s *session, excess int, c *stats.Collector) error {
 		// The excess is this client's appends the server has not reported yet.
 		return d.run(s, cmdNoop, c)
 	}
+	s.last = string(cmdDelete)
 	t0 := time.Now()
 	lines, err := s.cl.do(fmt.Sprintf(`STORE 1:%d +FLAGS.SILENT (\Deleted)`, k))
 	c.Observe(string(cmdDelete), time.Since(t0), err)

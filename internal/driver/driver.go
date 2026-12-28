@@ -187,7 +187,7 @@ func pace(ctx context.Context, rate float64, c *stats.Collector) <-chan struct{}
 				return
 			}
 			if late := time.Since(slot); late > interval {
-				c.Observe("RATE late", late, nil)
+				c.Late("RATE late", slot, late)
 			}
 		}
 	}()

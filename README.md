@@ -148,6 +148,19 @@ A session the server ended is opened again at once; a failed open is tried
 again after `-idle-reopen` (default 1s). So the rows show what a backend restart
 costs a client that only waits for mail.
 
+**A lost session says why.** A mix client whose command failed drops its
+session and logs in again; an IDLE stream the server ended is opened again.
+Each logs one line with the client number, the user, the command it was in,
+the error and the time:
+
+```json
+{"level":"INFO","msg":"imap: session dropped, the client logs in again","client":3,"user":"u26@d00001.test","command":"STORE","err":"imap: STORE 135:154 +FLAGS.SILENT (\\Seen): NO [UNAVAILABLE] Server restarted, command not completed","at":"2026-12-28T12:16:07.9Z"}
+{"level":"INFO","msg":"imap idle: stream ended, the client opens it again","client":0,"user":"u26@d00001.test","command":"IDLE","err":"imap idle: the server ended the session: * BYE ...","at":"2026-12-28T12:16:07.9Z","life_ms":30112}
+```
+
+`command` for an IDLE stream is `IDLE` while the session waits and `DONE`
+while it ends a refresh.
+
 **Delivery to the IDLE folder** times how fast a new message reaches the
 sessions that wait for it. With `-idle-deliver-addr` the run delivers over
 LMTP to the INBOX the IDLE sessions watch, `-idle-deliver-rate` messages a
@@ -450,6 +463,20 @@ neither and a failure that cannot be attributed to either.
 
 Percentiles rather than a mean alone: a mean hides the tail, and the tail is
 what an operator notices.
+
+**Late starts are on the clock.** A start against a fixed schedule (`-rate`,
+`-idle-deliver-rate`) that comes more than one interval after its slot logs a
+line with the row, the planned start and the delay:
+
+```json
+{"level":"INFO","msg":"loadtest: late start","row":"RATE late","planned":"2026-12-28T12:16:09.1Z","delay_ms":1793.07}
+```
+
+The `-json` summary gives `startedAt`, `lateBucketSeconds` (10) and `late`:
+for each row of late starts, the count per 10 s of the run by the planned
+start, element *i* from `startedAt` + 10·*i* s. A run without late starts has
+no `late`. So a report can put the late starts on the time axis of another
+event, such as a pod delete.
 
 **Exit status is the gate.** Non-zero when any protocol error occurred, so a
 Kubernetes Job fails without anything parsing the output.

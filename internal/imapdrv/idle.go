@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -101,12 +102,17 @@ func (d *Driver) holdIdle(ctx context.Context, id int, cfg IdleConfig, l *ledger
 			continue
 		}
 		start := time.Now()
-		err = idle(ctx, cl, count, cfg.Refresh, l, col)
+		cmd, err := idle(ctx, cl, count, cfg.Refresh, l, col)
 		cl.close()
 		if ctx.Err() != nil {
 			return
 		}
 		col.Observe("IDLE stream", time.Since(start), err)
+		if err != nil {
+			slog.Info("imap idle: stream ended, the client opens it again", "client", id, "user", user,
+				"command", cmd, "err", err.Error(), "at", time.Now().UTC().Format(time.RFC3339Nano),
+				"life_ms", time.Since(start).Milliseconds())
+		}
 	}
 }
 
@@ -175,8 +181,15 @@ func (c *client) endIdle(timeout time.Duration) ([]string, error) {
 }
 
 // idle reads the session until the server ends it or ctx does; every refresh
-// it ends the IDLE with DONE and starts another.
-func idle(ctx context.Context, cl *client, count int, refresh time.Duration, l *ledger, col *stats.Collector) error {
+// it ends the IDLE with DONE and starts another. It returns the command the
+// session was in when it ended.
+func idle(ctx context.Context, cl *client, count int, refresh time.Duration, l *ledger, col *stats.Collector) (string, error) {
+	cmd := "IDLE"
+	err := idleLoop(ctx, cl, count, refresh, l, col, &cmd)
+	return cmd, err
+}
+
+func idleLoop(ctx context.Context, cl *client, count int, refresh time.Duration, l *ledger, col *stats.Collector, cmd *string) error {
 	stop := context.AfterFunc(ctx, func() { _ = cl.conn.SetReadDeadline(time.Now()) })
 	defer stop()
 	timeout := cl.timeout
@@ -194,6 +207,7 @@ func idle(ctx context.Context, cl *client, count int, refresh time.Duration, l *
 			if ctx.Err() != nil {
 				return nil
 			}
+			*cmd = "DONE"
 			t0 := time.Now()
 			lines, err := cl.endIdle(timeout)
 			col.Observe("IDLE done", time.Since(t0), err)
@@ -202,6 +216,7 @@ func idle(ctx context.Context, cl *client, count int, refresh time.Duration, l *
 			}
 			partial = ""
 			tr.apply(lines)
+			*cmd = "IDLE"
 			if err := cl.startIdle(timeout); err != nil {
 				return err
 			}
