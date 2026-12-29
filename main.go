@@ -74,6 +74,8 @@ var (
 	flagRetr = flag.Int("retr", 10, "messages one POP3 session retrieves; 0 surveys without retrieving")
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
 	flagUIDL = flag.Bool("uidl", false, "POP3: ask for the unique-id listing as a keep-mail-on-server client does")
+	flagHold = flag.Duration("hold", 0, "POP3: hold each session this long and check its RETR bytes, numbering, STAT and the maildrop after it; 0 runs a session per iteration")
+	flagPace = flag.Duration("pace", time.Second, "POP3: the pause between the commands of a held session")
 
 	flagStartTLS   = flag.Bool("starttls", false, "ManageSieve: upgrade the connection with STARTTLS before the login")
 	flagScripts    = flag.Int("scripts", 2, "ManageSieve: scripts each client keeps")
@@ -240,15 +242,25 @@ func runPOP3(ctx context.Context, c *stats.Collector) error {
 		MessagesPerSession: *flagRetr,
 		Delete:             *flagDele,
 		UIDL:               *flagUIDL,
+		Hold:               *flagHold,
+		Pace:               *flagPace,
 	})
 	if err != nil {
 		fail("%v", err)
 	}
 	slog.Info("loadtest: starting", "protocol", "pop3", "addr", *flagAddr,
 		"users", len(users), "concurrency", *flagConcurrency,
-		"retr_per_session", *flagRetr, "delete", *flagDele)
+		"retr_per_session", *flagRetr, "delete", *flagDele, "hold", flagHold.String(), "pace", flagPace.String())
 	if *flagDele {
 		slog.Warn("loadtest: -delete is on — this run consumes the mailboxes it reads")
+	}
+	worker := d.Session
+	if *flagHold > 0 {
+		// One user per client: two held sessions of one user wait on its lock.
+		if *flagConcurrency > len(users) {
+			fail("-hold needs no more clients than users: -concurrency %d, %d users", *flagConcurrency, len(users))
+		}
+		worker = d.Held
 	}
 
 	return driver.Run(ctx, driver.Options{
@@ -259,7 +271,7 @@ func runPOP3(ctx context.Context, c *stats.Collector) error {
 		RampUp:          *flagRampUp,
 		StopOnError:     *flagStopOnError,
 		MaxErrorsInARow: *flagMaxErrRow,
-	}, c, d.Session)
+	}, c, worker)
 }
 
 // runManageSieve holds persistent ManageSieve sessions that edit each client's

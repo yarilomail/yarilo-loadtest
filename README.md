@@ -47,7 +47,7 @@ seed before 0.8.0.
 |:---|:---|
 | LMTP | implemented — delivery storm, configurable sizes and fan-out |
 | IMAP | implemented — APPEND/FETCH/STORE/SEARCH over a configurable mailbox set |
-| POP3 | implemented — full sessions, bounded retrieval, optional DELE |
+| POP3 | implemented — full sessions, bounded retrieval, optional DELE; held sessions that check the numbering and the maildrop after QUIT |
 | JMAP | implemented — session discovery, Mailbox/get, chained Email/query+get |
 | ManageSieve | implemented — persistent sessions that store, read, list and activate scripts and check what the server returns |
 
@@ -250,6 +250,47 @@ expensive at the end. `-retr 0` surveys without retrieving.
 the point if you are measuring that path, and destroys the mailboxes every
 other run measures against if you are not. The run logs a warning when it is
 enabled.
+
+**`-hold` makes each session a held one.** A backend restart takes seconds,
+and a session per iteration lasts milliseconds, so a restart almost never
+falls inside one. A held session lasts `-hold`, with `-pace` between its
+commands:
+
+```sh
+yarilo-loadtest -protocol pop3 -addr yarilo-pop3-login:110 \
+  -users u41@d00001.test:5 -password-env STAND_PASSWORD \
+  -concurrency 5 -duration 3m -hold 90s -pace 1s -retr 10 -delete
+```
+
+It logs in, takes the `UIDL` listing, and works through the cycle `RETR`,
+`UIDL`, `STAT`, `RETR`. The first `RETR` takes the newest message it has not
+retrieved yet, up to `-retr` of them; the second reads the same message again,
+and the two must match byte for byte. Only the held session reads, so the
+read marks after a run are exactly the messages it logs. With `-delete` it
+marks every second message with `DELE`, after its second read. The session checks what the server says
+against the listing at its start:
+
+| Row | An error means |
+|:---|:---|
+| `RETR check` | the second `RETR` of a message answered other bytes than the first |
+| `UIDL check` | a number names another message than at the start, a message is missing, or a marked one is still listed |
+| `STAT check` | the count is not the start's count minus the marked messages |
+| `QUIT check` | after `QUIT`, a new session finds a marked message still there, or a kept one gone |
+| `drop check` | after a lost session, a new session finds a message gone; with no `QUIT` nothing is removed |
+
+A wrong answer and an `-ERR` count as errors and the session goes on; a
+message whose `RETR check` fails is not marked. A lost session (end of
+stream, timeout) logs `pop3: session lost, the client logs in again` with the
+command it was on, the error, the time, and the `-ERR` line it ended after
+when the last command had one. Then the client logs in again. Mail
+that arrives during a session is not counted. When a check finds the maildrop
+still locked by a lost session, it tries again every `-pace` until `-timeout`.
+
+Each held session ends with the log line `pop3: held session ended`, with the
+unique ids it retrieved and deleted and whether it ended with `QUIT`, so a run
+can check the read marks afterwards. It is written on every way out of the
+session, the end of the run included. A held session keeps its maildrop
+locked, so `-hold` needs no more clients than users: client n uses user n.
 
 ### ManageSieve
 
@@ -581,6 +622,8 @@ Kubernetes Job fails without anything parsing the output.
 | `-retr` | 10 | POP3: messages one session retrieves; `0` surveys without retrieving |
 | `-delete` | false | POP3: `DELE` what was retrieved — consumes the corpus |
 | `-uidl` | false | POP3: ask for the unique-id listing |
+| `-hold` | 0 | POP3: hold each session this long and check it (rows `RETR check`, `UIDL check`, `STAT check`, `QUIT check`, `drop check`); 0 runs a session per iteration |
+| `-pace` | 1s | POP3: the pause between the commands of a held session |
 | `-starttls` | false | ManageSieve: upgrade the connection with `STARTTLS` before the login |
 | `-scripts` | 2 | ManageSieve: scripts each client keeps |
 | `-script-size` | 512 | ManageSieve: bytes each stored script is padded to |
