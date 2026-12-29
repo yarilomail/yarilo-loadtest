@@ -54,6 +54,11 @@ func TestDefaultsThatProtectTheCorpus(t *testing.T) {
 			why:  "same as duration: one of the two bounds has to be set deliberately",
 		},
 		{
+			flag: "hold",
+			want: "0s",
+			why:  "a held POP3 session keeps its maildrop locked for its length; the session per iteration is the default",
+		},
+		{
 			flag: "stop-on-error",
 			want: "false",
 			why:  "a run that stops at the first blip reports less than one that counts them",
@@ -74,9 +79,9 @@ func TestDefaultsThatProtectTheCorpus(t *testing.T) {
 // A guard over a list of names stops guarding the moment a name is wrong, and
 // says nothing while it does. Every entry above must resolve.
 func TestGuardedFlagsAllExist(t *testing.T) {
-	const guarded = 7
+	const guarded = 8
 	var found int
-	for _, name := range []string{"delete", "retr", "window", "concurrency", "duration", "iterations", "stop-on-error"} {
+	for _, name := range []string{"delete", "retr", "window", "concurrency", "duration", "iterations", "stop-on-error", "hold"} {
 		if flag.Lookup(name) != nil {
 			found++
 		}

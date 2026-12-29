@@ -6,7 +6,8 @@
 // POP3 server locks the maildrop for the duration of a session (RFC 1939 §3),
 // so a client that stays connected keeps every other client for that user
 // locked out. A generator that held its sessions open would measure its own
-// lock contention and report it as the server's.
+// lock contention and report it as the server's. Held sessions (Held) are the
+// exception, one user per client, for a backend restart inside a session.
 package pop3drv
 
 import (
@@ -55,6 +56,11 @@ type Config struct {
 	// mail on the server uses to work out what it has not seen. It is a
 	// separate cost from LIST on some backends.
 	UIDL bool
+
+	// Hold, when set, makes each session a held one (Held): it lasts this
+	// long, with Pace between its commands.
+	Hold time.Duration
+	Pace time.Duration
 }
 
 // Driver runs POP3 sessions.
@@ -75,6 +81,9 @@ func New(cfg Config) (*Driver, error) {
 	}
 	if cfg.MessagesPerSession < 0 {
 		return nil, fmt.Errorf("pop3: -retr must not be negative")
+	}
+	if cfg.Hold < 0 || cfg.Pace < 0 {
+		return nil, fmt.Errorf("pop3: -hold and -pace must not be negative")
 	}
 	return &Driver{cfg: cfg}, nil
 }
@@ -285,11 +294,20 @@ func (c *client) readStatus() (string, error) {
 	case strings.HasPrefix(line, "+OK"):
 		return strings.TrimSpace(strings.TrimPrefix(line, "+OK")), nil
 	case strings.HasPrefix(line, "-ERR"):
-		return "", fmt.Errorf("pop3: %s", line)
+		return "", refusal(line)
 	default:
 		return "", fmt.Errorf("pop3: unexpected reply %q", line)
 	}
 }
+
+// errRefused is an -ERR reply: the command failed, the connection is usable.
+var errRefused = errors.New("pop3: -ERR")
+
+// refusal is an -ERR reply line.
+type refusal string
+
+func (r refusal) Error() string        { return "pop3: " + string(r) }
+func (r refusal) Is(target error) bool { return target == errRefused }
 
 // readMultiline consumes lines until the terminating dot, counting them.
 //
