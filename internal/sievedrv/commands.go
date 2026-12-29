@@ -15,6 +15,8 @@ const (
 	cmdGet       command = "GETSCRIPT"
 	cmdList      command = "LISTSCRIPTS"
 	cmdActivate  command = "SETACTIVE"
+	cmdDelete    command = "DELETESCRIPT"
+	cmdRename    command = "RENAMESCRIPT"
 	cmdCheck     command = "CHECKSCRIPT"
 	cmdHaveSpace command = "HAVESPACE"
 	cmdNoop      command = "NOOP"
@@ -26,15 +28,17 @@ type Profile struct {
 	Get       int
 	List      int
 	Activate  int
+	Delete    int
+	Rename    int
 	Check     int
 	HaveSpace int
 	Noop      int
 }
 
 // DefaultProfile is a user editing filters: scripts are read and listed more
-// often than they are stored, and activated now and then.
+// often than they are stored, and activated, renamed or deleted now and then.
 func DefaultProfile() Profile {
-	return Profile{Put: 20, Get: 30, List: 20, Activate: 10, Check: 5, HaveSpace: 5, Noop: 10}
+	return Profile{Put: 20, Get: 30, List: 15, Activate: 10, Delete: 5, Rename: 5, Check: 5, HaveSpace: 5, Noop: 5}
 }
 
 // weights is the enabled commands in a fixed order, so two runs of one
@@ -42,6 +46,7 @@ func DefaultProfile() Profile {
 func (p Profile) weights() []weighted {
 	all := []weighted{
 		{cmdPut, p.Put}, {cmdGet, p.Get}, {cmdList, p.List}, {cmdActivate, p.Activate},
+		{cmdDelete, p.Delete}, {cmdRename, p.Rename},
 		{cmdCheck, p.Check}, {cmdHaveSpace, p.HaveSpace}, {cmdNoop, p.Noop},
 	}
 	out := all[:0]
@@ -108,6 +113,10 @@ func ParseProfile(spec string) (Profile, error) {
 			p.List = n
 		case "activate":
 			p.Activate = n
+		case "delete":
+			p.Delete = n
+		case "rename":
+			p.Rename = n
 		case "check":
 			p.Check = n
 		case "havespace":

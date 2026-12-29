@@ -1,6 +1,6 @@
 // Package sievedrv is the ManageSieve driver (RFC 5804): persistent sessions
-// that store, read, list and activate the client's own scripts, and check
-// that what the server answers is what the client stored.
+// that store, read, list, activate, rename and delete the client's own
+// scripts, and check that what the server answers is what the client stored.
 //
 // Persistent, as the IMAP driver is: a ManageSieve client stays connected
 // while its user edits filters, and a session that lives through a server
@@ -12,11 +12,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -24,7 +22,6 @@ import (
 	"time"
 
 	"github.com/yarilomail/yarilo-loadtest/internal/conncut"
-	"github.com/yarilomail/yarilo-loadtest/internal/stats"
 )
 
 // Config describes a ManageSieve run.
@@ -69,178 +66,14 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.Profile == (Profile{}) {
 		cfg.Profile = DefaultProfile()
 	}
+	if cfg.Profile.Delete > 0 && cfg.Scripts < 2 {
+		return nil, fmt.Errorf("managesieve: delete needs -scripts 2 or more: the first script is the one SETACTIVE uses")
+	}
 	d := &Driver{cfg: cfg, weights: cfg.Profile.weights()}
 	if len(d.weights) == 0 {
 		return nil, fmt.Errorf("managesieve: every command has zero weight")
 	}
 	return d, nil
-}
-
-// session is one client's connection and what it stored.
-type session struct {
-	user string
-	cl   *client
-	// stored is the content of each script as this client last put it; a
-	// script not put yet is absent.
-	stored map[string]string
-	// version makes each put of a script differ from the one before.
-	version int
-	last    string
-}
-
-// RunClient is one persistent client: it logs in once and issues commands
-// over the same connection until the run ends. A failed command drops the
-// session; the next call logs in again.
-func (d *Driver) RunClient(ctx context.Context, id int, c *stats.Collector) error {
-	s := &session{user: d.cfg.Users[id%len(d.cfg.Users)], stored: map[string]string{}}
-	defer func() {
-		if s.cl != nil {
-			s.cl.close()
-		}
-	}()
-	if err := d.connect(ctx, s, c); err != nil {
-		if ctx.Err() == nil {
-			dropped(id, s, err)
-		}
-		return err
-	}
-	for ctx.Err() == nil {
-		if err := d.step(id, s, c); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			dropped(id, s, err)
-			return err
-		}
-	}
-	return nil
-}
-
-// dropped logs why a client lost its session, with the time, so a run across
-// a server restart can be read against the restart.
-func dropped(id int, s *session, err error) {
-	slog.Info("managesieve: session dropped, the client logs in again", "client", id, "user", s.user,
-		"command", s.last, "err", err.Error(), "at", time.Now().UTC().Format(time.RFC3339Nano))
-}
-
-func (d *Driver) connect(ctx context.Context, s *session, c *stats.Collector) error {
-	s.last = "connect"
-	t0 := time.Now()
-	cl, err := dial(ctx, d.cfg)
-	c.Observe("connect", time.Since(t0), err)
-	if err != nil {
-		return err
-	}
-	s.cl = cl
-	s.last = "greeting"
-	t0 = time.Now()
-	_, err = cl.reply()
-	c.Observe("greeting", time.Since(t0), err)
-	if err != nil {
-		return err
-	}
-	if d.cfg.StartTLS {
-		s.last = "STARTTLS"
-		t0 = time.Now()
-		err = cl.startTLS(d.cfg)
-		c.Observe("STARTTLS", time.Since(t0), err)
-		if err != nil {
-			return err
-		}
-	}
-	s.last = "AUTHENTICATE"
-	t0 = time.Now()
-	plain := base64.StdEncoding.EncodeToString([]byte("\x00" + s.user + "\x00" + d.cfg.Password))
-	_, err = cl.do(`AUTHENTICATE "PLAIN" "` + plain + `"`)
-	c.Observe("AUTHENTICATE", time.Since(t0), err)
-	if err != nil {
-		return fmt.Errorf("managesieve: login %s: %w", s.user, err)
-	}
-	return nil
-}
-
-// scriptName is the k-th script of client id.
-func scriptName(id, k int) string { return fmt.Sprintf("loadtest-%d-%d", id, k) }
-
-// script is a valid Sieve script that names its client and version, padded
-// to about size bytes.
-func script(id, version, size int) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "require \"fileinto\";\r\n# loadtest client %d version %d\r\n", id, version)
-	fmt.Fprintf(&b, "if header :contains \"subject\" \"loadtest-%d-%d\" { fileinto \"INBOX\"; }\r\n", id, version)
-	for b.Len()+4 < size {
-		b.WriteString("# " + strings.Repeat("x", min(70, size-b.Len()-4)) + "\r\n")
-	}
-	return b.String()
-}
-
-// step issues one command of the profile. A command that reads a script the
-// client has not stored stores it first: there is nothing to check before.
-func (d *Driver) step(id int, s *session, c *stats.Collector) error {
-	n := d.seq.Add(1) - 1
-	cmd := pick(d.weights, n)
-	name := scriptName(id, int(n)%d.cfg.Scripts)
-	if _, ok := s.stored[name]; !ok && cmd != cmdNoop && cmd != cmdHaveSpace && cmd != cmdCheck {
-		cmd = cmdPut
-	}
-	s.last = string(cmd)
-	t0 := time.Now()
-	err := d.run(id, s, cmd, name)
-	c.Observe(string(cmd), time.Since(t0), err)
-	return err
-}
-
-func (d *Driver) run(id int, s *session, cmd command, name string) error {
-	cl := s.cl
-	switch cmd {
-	case cmdPut:
-		s.version++
-		body := script(id, s.version, d.cfg.ScriptSize)
-		if _, err := cl.do(fmt.Sprintf("PUTSCRIPT %q {%d+}\r\n%s", name, len(body), body)); err != nil {
-			return err
-		}
-		s.stored[name] = body
-		return nil
-	case cmdGet:
-		lines, err := cl.do(fmt.Sprintf("GETSCRIPT %q", name))
-		if err != nil {
-			return err
-		}
-		if got := strings.Join(lines, ""); got != s.stored[name] {
-			return fmt.Errorf("managesieve: GETSCRIPT %s answered other content than this client stored (%d bytes, stored %d)", name, len(got), len(s.stored[name]))
-		}
-		return nil
-	case cmdList:
-		lines, err := cl.do("LISTSCRIPTS")
-		if err != nil {
-			return err
-		}
-		listed := map[string]bool{}
-		for _, l := range lines {
-			if q, err := strconv.Unquote(strings.Fields(l + " ")[0]); err == nil {
-				listed[q] = true
-			}
-		}
-		for want := range s.stored {
-			if !listed[want] {
-				return fmt.Errorf("managesieve: LISTSCRIPTS does not list %s, which this client stored", want)
-			}
-		}
-		return nil
-	case cmdActivate:
-		_, err := cl.do(fmt.Sprintf("SETACTIVE %q", name))
-		return err
-	case cmdCheck:
-		body := script(id, 0, d.cfg.ScriptSize)
-		_, err := cl.do(fmt.Sprintf("CHECKSCRIPT {%d+}\r\n%s", len(body), body))
-		return err
-	case cmdHaveSpace:
-		_, err := cl.do(fmt.Sprintf("HAVESPACE %q %d", name, max(d.cfg.ScriptSize, 1)))
-		return err
-	default:
-		_, err := cl.do("NOOP")
-		return err
-	}
 }
 
 // client speaks as much ManageSieve as the driver needs.
@@ -311,10 +144,10 @@ func shown(cmd string) string {
 // inside them taken whole.
 func (c *client) do(cmd string) ([]string, error) {
 	if err := c.cut.Arm(); err != nil {
-		return nil, fmt.Errorf("managesieve: %s: %w", shown(cmd), err)
+		return nil, fmt.Errorf("managesieve: %s: %w: %w", shown(cmd), errLost, err)
 	}
 	if _, err := io.WriteString(c.conn, cmd+"\r\n"); err != nil {
-		return nil, fmt.Errorf("managesieve: write %s: %w", shown(cmd), err)
+		return nil, fmt.Errorf("managesieve: write %s: %w: %w", shown(cmd), errLost, err)
 	}
 	lines, err := c.reply()
 	if err != nil {
@@ -323,8 +156,37 @@ func (c *client) do(cmd string) ([]string, error) {
 	return lines, nil
 }
 
-// errReply is a reply that ended with NO or BYE.
-var errReply = errors.New("refused")
+// The three outcomes of a command that did not end in OK.
+var (
+	// errNo is a NO: the command failed and the session goes on.
+	errNo = errors.New("refused")
+	// errLost is a BYE, the end of the stream or a timeout: the session is gone.
+	errLost = errors.New("session lost")
+	// errWrong is an answer that differs from what the client stored.
+	errWrong = errors.New("wrong answer")
+)
+
+// refusal is a NO reply; code is its response code, such as TRYLATER.
+type refusal struct {
+	code string
+	line string
+}
+
+func (r *refusal) Error() string        { return "refused: " + r.line }
+func (r *refusal) Is(target error) bool { return target == errNo }
+
+// responseCode is the first atom of a "(CODE ...)" after NO.
+func responseCode(line string) string {
+	rest := strings.TrimSpace(line[2:])
+	if !strings.HasPrefix(rest, "(") {
+		return ""
+	}
+	end := strings.IndexAny(rest, ") /")
+	if end < 0 {
+		return ""
+	}
+	return strings.ToUpper(rest[1:end])
+}
 
 // reply reads up to the line that ends a reply: OK, NO or BYE. A literal's
 // content is one entry, read by its count, so a script line that starts with
@@ -334,19 +196,22 @@ func (c *client) reply() ([]string, error) {
 	for {
 		line, err := c.br.ReadString('\n')
 		if err != nil {
-			return lines, fmt.Errorf("read: %w", err)
+			return lines, fmt.Errorf("%w: read: %w", errLost, err)
 		}
 		up := strings.ToUpper(line)
+		text := strings.TrimRight(line, "\r\n")
 		switch {
 		case strings.HasPrefix(up, "OK"):
 			return lines, nil
-		case strings.HasPrefix(up, "NO"), strings.HasPrefix(up, "BYE"):
-			return lines, fmt.Errorf("%w: %s", errReply, strings.TrimRight(line, "\r\n"))
+		case strings.HasPrefix(up, "NO"):
+			return lines, &refusal{code: responseCode(text), line: text}
+		case strings.HasPrefix(up, "BYE"):
+			return lines, fmt.Errorf("%w: %s", errLost, text)
 		}
 		if n, ok := literalSize(line); ok {
 			p := make([]byte, n)
 			if _, err := io.ReadFull(c.br, p); err != nil {
-				return lines, fmt.Errorf("read literal: %w", err)
+				return lines, fmt.Errorf("%w: read literal: %w", errLost, err)
 			}
 			lines = append(lines, string(p))
 			continue

@@ -262,23 +262,50 @@ yarilo-loadtest -protocol managesieve \
 
 **Persistent sessions**, as in the IMAP driver. A ManageSieve client stays
 connected while its user edits filters, and a session that lives through a
-backend restart is the thing this driver measures. A session that fails drops,
+backend restart is the thing this driver measures. A session that is lost drops,
 and the client logs in again; each drop is logged with its time and the command
 it hit, so a run across a restart can be read against the restart.
 
 Each client keeps `-scripts` scripts of about `-script-size` bytes, named
-`loadtest-<client>-<n>`, so two clients of one user never write the same
-script. The client remembers what it stored and checks the server's answers:
+`loadtest-<client>-<n>`, so two clients of one user never touch the same
+script. `RENAMESCRIPT` moves a script between `loadtest-<client>-<n>` and
+`loadtest-<client>-<n>-r`. `SETACTIVE` uses the first script and
+`DELETESCRIPT` the others, so the client never deletes the active script;
+`delete` needs `-scripts 2` or more. A new session lists the scripts first and
+takes the ones an earlier session of the client left.
+
+The client remembers what it stored and checks the server's answers:
 
 - `GETSCRIPT` must return the exact content the client last put.
-- `LISTSCRIPTS` must list every script the client stored.
+- `LISTSCRIPTS` must list every script the client holds, and none it deleted
+  or renamed away.
 
-A wrong answer is an error and drops the session. A command that reads a
-script the client has not stored yet stores it first.
+A command that reads a script the client has not stored yet stores it first.
 
-The default mix is `put=20,get=30,list=20,activate=10,check=5,havespace=5,noop=10`;
+A command that does not end in `OK` has one of three outcomes:
+
+| Outcome | What the client does | Where it shows |
+|:---|:---|:---|
+| `NO` | the command failed; the session goes on, and the client's record of its scripts does not change | an error in the command's row |
+| `BYE`, end of the stream, timeout | the session is lost; the error carries the server's line when there is one, and the client logs in again | an error in the command's row, and a `session lost` log line |
+| wrong answer to `GETSCRIPT` or `LISTSCRIPTS` | the session goes on | an error in the row `GETSCRIPT check` or `LISTSCRIPTS check` |
+
+`NO (TRYLATER)` says the server cannot tell whether a write ran. The client
+then asks:
+
+- `DELETESCRIPT`, `RENAMESCRIPT`, `SETACTIVE` and `PUTSCRIPT` of a new script:
+  `LISTSCRIPTS`.
+- `PUTSCRIPT` over a script that exists: `GETSCRIPT`, because a listing cannot
+  tell the old content from the new.
+
+Each answer counts in the row `TRYLATER done` or `TRYLATER not done`, and the
+client records the outcome and goes on. An answer that is neither counts as an
+error in `TRYLATER check`.
+
+The default mix is
+`put=20,get=30,list=15,activate=10,delete=5,rename=5,check=5,havespace=5,noop=5`;
 `-profile` takes the same names. `-starttls` upgrades the connection before
-the login (RFC 5804 §2.2); the login is `AUTHENTICATE "PLAIN"`, and an error
+the login (RFC 5804 §2.2). The login is `AUTHENTICATE "PLAIN"`, and an error
 never prints the credentials or a script body.
 
 ### JMAP
