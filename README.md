@@ -262,22 +262,17 @@ yarilo-loadtest -protocol pop3 -addr yarilo-pop3-login:110 \
   -concurrency 5 -duration 3m -hold 90s -pace 1s -retr 10 -delete
 ```
 
-First a short reference session reads the messages the held session will
-retrieve, with `RETR`, and ends with `QUIT` and no `DELE`. Its digests are
-what the held session's `RETR` replies must match. It removes nothing, so the
-checks after `QUIT` and after a drop do not see it; it does set the read marks
-of those messages. Its commands stay out of the rows, apart from the row
-`RETR reference`.
-
-Then the held session logs in, takes the `UIDL` listing, and works through the cycle
-`RETR`, `UIDL`, `STAT`, `NOOP`. `RETR` takes the newest message it has not
-retrieved yet, up to `-retr` of them; with `-delete` it marks every second
-message it retrieves with `DELE`. The session checks what the server says
+It logs in, takes the `UIDL` listing, and works through the cycle `RETR`,
+`UIDL`, `STAT`, `RETR`. The first `RETR` takes the newest message it has not
+retrieved yet, up to `-retr` of them; the second reads the same message again,
+and the two must match byte for byte. Only the held session reads, so the
+read marks after a run are exactly the messages it logs. With `-delete` it
+marks every second message with `DELE`, after its second read. The session checks what the server says
 against the listing at its start:
 
 | Row | An error means |
 |:---|:---|
-| `RETR check` | the bytes of a message are not those of the reference session's `RETR` of it |
+| `RETR check` | the second `RETR` of a message answered other bytes than the first |
 | `UIDL check` | a number names another message than at the start, a message is missing, or a marked one is still listed |
 | `STAT check` | the count is not the start's count minus the marked messages |
 | `QUIT check` | after `QUIT`, a new session finds a marked message still there, or a kept one gone |
@@ -292,9 +287,9 @@ that arrives during a session is not counted. When a check finds the maildrop
 still locked by a lost session, it tries again every `-pace` until `-timeout`.
 
 Each held session ends with the log line `pop3: held session ended`, with the
-unique ids it retrieved and deleted, the ones the reference session read
-(`read_before`), and whether it ended with `QUIT`, so a run can check the read
-marks afterwards. A held session keeps its maildrop
+unique ids it retrieved and deleted and whether it ended with `QUIT`, so a run
+can check the read marks afterwards. It is written on every way out of the
+session, the end of the run included. A held session keeps its maildrop
 locked, so `-hold` needs no more clients than users: client n uses user n.
 
 ### ManageSieve

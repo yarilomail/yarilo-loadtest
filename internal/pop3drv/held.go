@@ -22,23 +22,17 @@ import (
 // lock, so a held run needs one user per client.
 func (d *Driver) Held(ctx context.Context, id int, c *stats.Collector) error {
 	user := d.cfg.Users[id%len(d.cfg.Users)]
-	h := &held{d: d, id: id, user: user, col: c, deleted: map[int]bool{}, ref: map[string][sha256.Size]byte{}}
-	// The reference session sets read marks: every way out is logged.
+	h := &held{d: d, id: id, user: user, col: c, deleted: map[int]bool{}, pending: -1}
+	cl, err := d.loginWhenFree(ctx, c, user)
+	if err != nil {
+		return err
+	}
+	// RETR sets read marks: every way out is logged.
 	defer func() {
 		if !h.logged {
 			h.ended(false)
 		}
 	}()
-	if err := h.reference(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	cl, err := d.login(ctx, c, user)
-	if err != nil {
-		return err
-	}
 	defer func() { cl.close() }()
 	h.cl = cl
 	if h.start, err = cl.uidl(c, "UIDL"); err != nil {
@@ -99,49 +93,15 @@ type held struct {
 	// deleted is what this session marked with DELE.
 	deleted   map[int]bool
 	retrieved []string
-	// ref is the digest of each message as the reference session read it.
-	ref        map[string][sha256.Size]byte
-	readBefore []string
+	// pending is the message the cycle read first and reads again at its end,
+	// with the digest of that first read; -1 when there is none.
+	pending int
+	first   [sha256.Size]byte
 	// last is the command in flight; refused the -ERR line of the last
 	// command when it failed.
 	last    string
 	refused string
 	logged  bool
-}
-
-// reference reads, in a short session before the held one, the messages the
-// held session will retrieve, as the digests its RETR replies must match. It
-// removes nothing, so the checks after QUIT and after a drop do not see it.
-func (h *held) reference(ctx context.Context) error {
-	t0 := time.Now()
-	err := h.readReference(ctx)
-	h.col.Observe("RETR reference", time.Since(t0), err)
-	return err
-}
-
-func (h *held) readReference(ctx context.Context) error {
-	scratch := stats.New()
-	cl, err := h.d.loginWhenFree(ctx, scratch, h.user)
-	if err != nil {
-		return err
-	}
-	defer cl.close()
-	listing, err := cl.uidl(scratch, "UIDL")
-	if err != nil {
-		return err
-	}
-	for _, n := range newestFirst(listing) {
-		if len(h.readBefore) >= h.d.cfg.MessagesPerSession {
-			break
-		}
-		sum, err := cl.body(scratch, n)
-		if err != nil {
-			return err
-		}
-		h.ref[listing[n]] = sum
-		h.readBefore = append(h.readBefore, listing[n])
-	}
-	return cl.cmd(scratch, "QUIT", "QUIT")
 }
 
 // newestFirst is the message numbers of a listing, newest first, as a client
@@ -161,8 +121,10 @@ func (h *held) lost(err error) {
 		"command", h.last, "err", err.Error(), "after", h.refused, "at", time.Now().UTC().Format(time.RFC3339Nano))
 }
 
-// step is one command of the cycle RETR, UIDL check, STAT check, NOOP. With
-// Delete, every second message retrieved is marked.
+// step is one command of the cycle: RETR of a new message, UIDL check, STAT
+// check, RETR of the same message again. The two reads must match, which
+// needs no read by anyone else; with Delete, every second message is marked
+// after its second read.
 func (h *held) step(step int) error {
 	switch step % 4 {
 	case 0:
@@ -177,16 +139,27 @@ func (h *held) step(step int) error {
 		if err != nil {
 			return err
 		}
-		uid := h.start[n]
-		h.retrieved = append(h.retrieved, uid)
-		if ref, ok := h.ref[uid]; ok {
-			var werr error
-			if sum != ref {
-				werr = fmt.Errorf("pop3: RETR %d (%s) answered other bytes than an uncut RETR of it: %w", n, uid, errWrong)
-			}
-			if err := h.observe("RETR check", werr); err != nil {
-				return err
-			}
+		h.retrieved = append(h.retrieved, h.start[n])
+		h.pending, h.first = n, sum
+		return nil
+	case 3:
+		n := h.pending
+		if n < 0 {
+			h.last = "NOOP"
+			return h.cl.cmd(h.col, "NOOP", "NOOP")
+		}
+		h.pending = -1
+		h.last = "RETR"
+		sum, err := h.cl.body(h.col, n)
+		if err != nil {
+			return err
+		}
+		var werr error
+		if sum != h.first {
+			werr = fmt.Errorf("pop3: the second RETR %d (%s) answered other bytes than the first: %w", n, h.start[n], errWrong)
+		}
+		if err := h.observe("RETR check", werr); err != nil {
+			return err
 		}
 		if !h.d.cfg.Delete || len(h.retrieved)%2 == 1 {
 			return nil
@@ -215,10 +188,8 @@ func (h *held) step(step int) error {
 			werr = fmt.Errorf("pop3: STAT counts %d messages, want %d (%d at the start, %d marked deleted): %w", count, want, len(h.start), len(h.deleted), errWrong)
 		}
 		return h.observe("STAT check", werr)
-	default:
-		h.last = "NOOP"
-		return h.cl.cmd(h.col, "NOOP", "NOOP")
 	}
+	return nil
 }
 
 // numbering holds a UIDL listing in the session against the one at its
@@ -261,7 +232,6 @@ func (h *held) ended(quit bool) {
 	}
 	slog.Info("pop3: held session ended", "client", h.id, "user", h.user, "quit", quit,
 		"retrieved", strings.Join(h.retrieved, ","), "deleted", strings.Join(deleted, ","),
-		"read_before", strings.Join(h.readBefore, ","),
 		"at", time.Now().UTC().Format(time.RFC3339Nano))
 }
 
