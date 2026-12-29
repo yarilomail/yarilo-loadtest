@@ -125,7 +125,31 @@ func (s *session) adopt() error {
 			}
 		}
 	}
+	for k := range s.names {
+		s.unpair(k, listed)
+	}
 	return nil
+}
+
+// unpair keeps one name of a slot that has both on the server, the active one
+// if either is, and deletes the other: a pair refuses every rename (#71).
+func (s *session) unpair(k int, listed map[string]bool) {
+	base := scriptName(s.id, k)
+	active, ok := listed[base+"-r"]
+	if _, both := listed[base]; !both || !ok {
+		return
+	}
+	keep, drop := base, base+"-r"
+	if active {
+		keep, drop = drop, keep
+	}
+	if _, err := s.call("DELETESCRIPT pair", fmt.Sprintf("DELETESCRIPT %q", drop)); err != nil {
+		slog.Warn("managesieve: a slot keeps both its names, one could not be deleted", "client", s.id, "user", s.user, "name", drop, "err", err.Error())
+		return
+	}
+	delete(s.held, drop)
+	s.gone[drop] = true
+	s.names[k] = keep
 }
 
 // slot is the slot of one of this client's script names.

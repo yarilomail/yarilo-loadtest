@@ -313,7 +313,11 @@ script. `RENAMESCRIPT` moves a script between `loadtest-<client>-<n>` and
 `loadtest-<client>-<n>-r`. `SETACTIVE` uses the first script and
 `DELETESCRIPT` the others, so the client never deletes the active script;
 `delete` needs `-scripts 2` or more. A new session lists the scripts first and
-takes the ones an earlier session of the client left.
+takes the ones an earlier session of the client left. A script that it finds
+under both of its names keeps the active one, or the base name when neither is
+active, and the client deletes the other; each such delete counts in the row
+`DELETESCRIPT pair`. Without that, every `RENAMESCRIPT` of the script is
+refused `NO (ALREADYEXISTS)`.
 
 The client remembers what it stored and checks the server's answers:
 
