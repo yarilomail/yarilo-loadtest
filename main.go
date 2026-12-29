@@ -74,7 +74,7 @@ var (
 	flagRetr = flag.Int("retr", 10, "messages one POP3 session retrieves; 0 surveys without retrieving")
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
 	flagUIDL = flag.Bool("uidl", false, "POP3: ask for the unique-id listing as a keep-mail-on-server client does")
-	flagHold = flag.Duration("hold", 0, "POP3: hold each session this long and check its numbering, STAT and the maildrop after it; 0 runs a session per iteration")
+	flagHold = flag.Duration("hold", 0, "POP3: hold each session this long and check its RETR bytes, numbering, STAT and the maildrop after it; 0 runs a session per iteration")
 	flagPace = flag.Duration("pace", time.Second, "POP3: the pause between the commands of a held session")
 
 	flagStartTLS   = flag.Bool("starttls", false, "ManageSieve: upgrade the connection with STARTTLS before the login")

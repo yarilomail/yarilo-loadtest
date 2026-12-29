@@ -2,8 +2,11 @@ package pop3drv_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -25,12 +28,19 @@ type maildrop struct {
 	sessions int
 	verbs    map[string]int
 
-	renumberAt  int  // from this command of the first session, UIDL shifts the numbers
+	// The faults below act in session faultIn: the held one, after the
+	// reference session.
+	faultIn     int
+	renumberAt  int  // from this command, UIDL shifts every number
+	swapAt      int  // from this command, UIDL swaps the messages of numbers 1 and 2
+	bodyLose    bool // RETR leaves out a line of the body
+	bodyRepeat  bool // RETR sends a line of the body twice
+	errThenCut  bool // the second RETR answers -ERR, and the connection closes at the next command
 	statDeleted bool // STAT counts the messages marked deleted
 	quitKeeps   bool // QUIT removes nothing
 	quitExtra   bool // QUIT also removes a message nobody deleted
 	dropApplies bool // a session that ends without QUIT still removes what it marked
-	cutAt       int  // the first session's connection closes at this command
+	cutAt       int  // the connection closes at this command
 	retrRefused bool // the first RETR answers -ERR
 	// lingers refuses this many logins with IN-USE after a session ends
 	// without QUIT, as a server that has not noticed the drop yet.
@@ -38,7 +48,7 @@ type maildrop struct {
 }
 
 func newMaildrop(n int) *maildrop {
-	m := &maildrop{verbs: map[string]int{}}
+	m := &maildrop{verbs: map[string]int{}, faultIn: 2}
 	for i := 1; i <= n; i++ {
 		m.uids = append(m.uids, fmt.Sprintf("uid%03d", i))
 	}
@@ -80,6 +90,8 @@ func (m *maildrop) handle(conn net.Conn) {
 		mine    bool
 		session int
 		n       int
+		retrs   int
+		cutNext bool
 	)
 	defer func() {
 		m.mu.Lock()
@@ -105,7 +117,8 @@ func (m *maildrop) handle(conn net.Conn) {
 		n++
 		m.mu.Lock()
 		m.verbs[verb]++
-		if mine && session == 1 && m.cutAt > 0 && n >= m.cutAt {
+		faulty := mine && session == m.faultIn
+		if faulty && ((m.cutAt > 0 && n >= m.cutAt) || cutNext) {
 			m.mu.Unlock()
 			return
 		}
@@ -147,20 +160,36 @@ func (m *maildrop) handle(conn net.Conn) {
 					continue
 				}
 				no := i + 1
-				if session == 1 && m.renumberAt > 0 && n >= m.renumberAt {
+				if faulty && m.renumberAt > 0 && n >= m.renumberAt {
 					no = len(msgs) - i
+				}
+				if faulty && m.swapAt > 0 && n >= m.swapAt && no <= 2 && !deleted[1] && !deleted[2] {
+					no = 3 - no
 				}
 				fmt.Fprintf(&b, "%d %s\r\n", no, u)
 			}
 			reply = b.String() + "."
 		case "RETR":
+			if faulty {
+				retrs++
+			}
 			switch {
-			case m.retrRefused && m.verbs["RETR"] == 1:
+			case faulty && m.retrRefused && retrs == 1:
 				reply = "-ERR no such message"
+			case faulty && m.errThenCut && retrs == 2:
+				reply = "-ERR [SYS/TEMP] try later"
+				cutNext = true
 			case num < 1 || num > len(msgs) || deleted[num]:
 				reply = "-ERR no such message"
 			default:
-				reply = "+OK\r\nSubject: x\r\n\r\nbody\r\n."
+				lines := []string{"Subject: " + msgs[num-1], "", "one", "two", "three", "four"}
+				switch {
+				case faulty && m.bodyLose:
+					lines = append(lines[:3], lines[4:]...)
+				case faulty && m.bodyRepeat:
+					lines = append(lines[:4], lines[3:]...)
+				}
+				reply = "+OK\r\n" + strings.Join(lines, "\r\n") + "\r\n."
 			}
 		case "DELE":
 			deleted[num] = true
@@ -171,7 +200,7 @@ func (m *maildrop) handle(conn net.Conn) {
 			if !m.quitKeeps {
 				m.remove(msgs, deleted)
 			}
-			if m.quitExtra {
+			if faulty && m.quitExtra {
 				for i, u := range m.uids {
 					if !slicesHas(msgs, deleted, u) {
 						m.uids = append(m.uids[:i], m.uids[i+1:]...)
@@ -231,7 +260,13 @@ func TestHeldSession(t *testing.T) {
 		left    int // messages in the maildrop after the session; -1 not checked
 	}{
 		{name: "clean", left: 8,
-			rows: map[string][2]int{"UIDL check": {-1, 0}, "STAT check": {-1, 0}, "QUIT check": {1, 0}, "RETR": {4, 0}, "DELE": {2, 0}, "drop check": {0, 0}}},
+			rows: map[string][2]int{"UIDL check": {-1, 0}, "STAT check": {-1, 0}, "QUIT check": {1, 0}, "RETR": {4, 0}, "RETR check": {4, 0}, "RETR reference": {1, 0}, "DELE": {2, 0}, "drop check": {0, 0}}},
+		{name: "two numbers swap their messages", setup: func(m *maildrop) { m.swapAt = 4 }, left: 8,
+			rows: map[string][2]int{"UIDL check": {-1, -1}, "STAT check": {-1, 0}, "QUIT check": {1, 0}}},
+		{name: "RETR loses a piece of the body", setup: func(m *maildrop) { m.bodyLose = true }, left: 10,
+			rows: map[string][2]int{"RETR check": {-1, -1}, "QUIT check": {1, 0}, "drop check": {0, 0}}},
+		{name: "RETR repeats a piece of the body", setup: func(m *maildrop) { m.bodyRepeat = true }, left: 10,
+			rows: map[string][2]int{"RETR check": {-1, -1}, "QUIT check": {1, 0}, "drop check": {0, 0}}},
 		{name: "numbers shift in the session", setup: func(m *maildrop) { m.renumberAt = 12 }, left: -1,
 			rows: map[string][2]int{"UIDL check": {-1, -1}, "QUIT check": {1, 0}}},
 		{name: "STAT counts the deleted", setup: func(m *maildrop) { m.statDeleted = true }, left: 8,
@@ -242,6 +277,8 @@ func TestHeldSession(t *testing.T) {
 			rows: map[string][2]int{"QUIT check": {1, 1}}},
 		{name: "a refused RETR leaves the session going", setup: func(m *maildrop) { m.retrRefused = true }, left: -1,
 			rows: map[string][2]int{"RETR": {-1, 1}, "QUIT check": {1, 0}}},
+		{name: "lost after an -ERR", setup: func(m *maildrop) { m.errThenCut = true }, wantErr: "EOF", left: 10,
+			rows: map[string][2]int{"RETR": {-1, 1}, "drop check": {1, 0}}},
 		{name: "lost: nothing removed, once the lock is free", setup: func(m *maildrop) { m.cutAt = 20; m.lingers = 3 }, wantErr: "EOF", left: 10,
 			rows: map[string][2]int{"drop check": {1, 0}, "QUIT check": {0, 0}}},
 		{name: "lost: the marks removed with no QUIT", setup: func(m *maildrop) { m.cutAt = 20; m.dropApplies = true }, wantErr: "EOF", left: -1,
@@ -300,14 +337,96 @@ func TestHeldSessionEndsWithTheRun(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
+	buf := &syncBuf{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, nil)))
+	defer slog.SetDefault(old)
 	c := stats.New()
 	if err := d.Held(ctx, 0, c); err != nil {
 		t.Fatalf("Held: %v", err)
 	}
-	if m.count("QUIT") != 0 {
-		t.Errorf("QUIT issued %d times at the end of the run", m.count("QUIT"))
+	// The reference session set read marks, so the session still logs its end.
+	buf.mu.Lock()
+	var ended []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(buf.b.String()), "\n") {
+		var e map[string]any
+		if json.Unmarshal([]byte(l), &e) == nil && e["msg"] == "pop3: held session ended" {
+			ended = append(ended, e)
+		}
+	}
+	buf.mu.Unlock()
+	if len(ended) != 1 || ended[0]["quit"] != false || ended[0]["read_before"] != "uid010,uid009,uid008,uid007" {
+		t.Errorf("held session ended lines %v, want one with quit false and read_before uid010..uid007", ended)
+	}
+	// The one QUIT is the reference session's.
+	if m.count("QUIT") != 1 {
+		t.Errorf("QUIT issued %d times, want 1: the held session sent one at the end of the run", m.count("QUIT"))
 	}
 	if n := c.Summary().Commands["drop check"].Count + c.Summary().Commands["QUIT check"].Count; n != 0 {
 		t.Errorf("%d checks at the end of the run", n)
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+// A lost session logs the command it was on, the error, the time, and the
+// -ERR line it ended after when there was one.
+func TestHeldSessionLogsTheLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		setup   func(*maildrop)
+		command string
+		after   string
+	}{
+		{name: "after an -ERR", setup: func(m *maildrop) { m.errThenCut = true }, command: "UIDL", after: "pop3: -ERR [SYS/TEMP] try later"},
+		{name: "with no -ERR", setup: func(m *maildrop) { m.cutAt = 20 }, command: "", after: ""},
+		{name: "an -ERR, then an OK, then lost", setup: func(m *maildrop) { m.retrRefused = true; m.cutAt = 20 }, command: "", after: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &syncBuf{}
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(buf, nil)))
+			defer slog.SetDefault(old)
+			m := newMaildrop(10)
+			tc.setup(m)
+			d, err := pop3drv.New(pop3drv.Config{
+				Addr: m.serve(t), Users: []string{"u1@example.com"}, Password: "pw", Timeout: 2 * time.Second,
+				MessagesPerSession: 4, Delete: true, Hold: time.Second, Pace: time.Millisecond,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Held(context.Background(), 0, stats.New()); err == nil {
+				t.Fatal("Held: no error for a lost session")
+			}
+			buf.mu.Lock()
+			defer buf.mu.Unlock()
+			var lost []map[string]any
+			for _, l := range strings.Split(strings.TrimSpace(buf.b.String()), "\n") {
+				var e map[string]any
+				if json.Unmarshal([]byte(l), &e) == nil && e["msg"] == "pop3: session lost, the client logs in again" {
+					lost = append(lost, e)
+				}
+			}
+			if len(lost) != 1 {
+				t.Fatalf("%d session-lost lines, want 1:\n%s", len(lost), buf.b.String())
+			}
+			e := lost[0]
+			if tc.command != "" && e["command"] != tc.command {
+				t.Errorf("command = %v, want %s", e["command"], tc.command)
+			}
+			if e["command"] == "" || !strings.Contains(fmt.Sprint(e["err"]), "EOF") || e["at"] == nil || e["after"] != tc.after {
+				t.Errorf("line %v: want a command, the EOF error, the time and after %q", e, tc.after)
+			}
+		})
 	}
 }

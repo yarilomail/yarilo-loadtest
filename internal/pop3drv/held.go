@@ -2,6 +2,7 @@ package pop3drv
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,7 +22,19 @@ import (
 // lock, so a held run needs one user per client.
 func (d *Driver) Held(ctx context.Context, id int, c *stats.Collector) error {
 	user := d.cfg.Users[id%len(d.cfg.Users)]
-	h := &held{d: d, id: id, user: user, col: c, deleted: map[int]bool{}}
+	h := &held{d: d, id: id, user: user, col: c, deleted: map[int]bool{}, ref: map[string][sha256.Size]byte{}}
+	// The reference session sets read marks: every way out is logged.
+	defer func() {
+		if !h.logged {
+			h.ended(false)
+		}
+	}()
+	if err := h.reference(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
 	cl, err := d.login(ctx, c, user)
 	if err != nil {
 		return err
@@ -31,34 +44,38 @@ func (d *Driver) Held(ctx context.Context, id int, c *stats.Collector) error {
 	if h.start, err = cl.uidl(c, "UIDL"); err != nil {
 		return err
 	}
-	for n := range h.start {
-		h.order = append(h.order, n)
-	}
-	// Newest first, as a client fetching what arrived works through it.
-	slices.SortFunc(h.order, func(a, b int) int { return b - a })
+	h.order = newestFirst(h.start)
 
 	until := time.Now().Add(d.cfg.Hold)
 	for step := 0; time.Now().Before(until); step++ {
 		if !pause(ctx, d.cfg.Pace) {
 			return nil
 		}
-		if err := h.step(step); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if errors.Is(err, errRefused) || errors.Is(err, errWrong) {
-				continue
-			}
-			h.ended(false)
-			h.check(ctx, "drop check", false)
-			return err
+		err := h.step(step)
+		switch {
+		case err == nil:
+			h.refused = ""
+			continue
+		case ctx.Err() != nil:
+			return nil
+		case errors.Is(err, errRefused):
+			h.refused = err.Error()
+			continue
+		case errors.Is(err, errWrong):
+			continue
 		}
+		h.lost(err)
+		h.ended(false)
+		h.check(ctx, "drop check", false)
+		return err
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
+	h.last = "QUIT"
 	if err := cl.cmd(c, "QUIT", "QUIT"); err != nil {
 		// A QUIT with no reply may or may not have run its update.
+		h.lost(err)
 		h.ended(false)
 		return err
 	}
@@ -82,6 +99,66 @@ type held struct {
 	// deleted is what this session marked with DELE.
 	deleted   map[int]bool
 	retrieved []string
+	// ref is the digest of each message as the reference session read it.
+	ref        map[string][sha256.Size]byte
+	readBefore []string
+	// last is the command in flight; refused the -ERR line of the last
+	// command when it failed.
+	last    string
+	refused string
+	logged  bool
+}
+
+// reference reads, in a short session before the held one, the messages the
+// held session will retrieve, as the digests its RETR replies must match. It
+// removes nothing, so the checks after QUIT and after a drop do not see it.
+func (h *held) reference(ctx context.Context) error {
+	t0 := time.Now()
+	err := h.readReference(ctx)
+	h.col.Observe("RETR reference", time.Since(t0), err)
+	return err
+}
+
+func (h *held) readReference(ctx context.Context) error {
+	scratch := stats.New()
+	cl, err := h.d.loginWhenFree(ctx, scratch, h.user)
+	if err != nil {
+		return err
+	}
+	defer cl.close()
+	listing, err := cl.uidl(scratch, "UIDL")
+	if err != nil {
+		return err
+	}
+	for _, n := range newestFirst(listing) {
+		if len(h.readBefore) >= h.d.cfg.MessagesPerSession {
+			break
+		}
+		sum, err := cl.body(scratch, n)
+		if err != nil {
+			return err
+		}
+		h.ref[listing[n]] = sum
+		h.readBefore = append(h.readBefore, listing[n])
+	}
+	return cl.cmd(scratch, "QUIT", "QUIT")
+}
+
+// newestFirst is the message numbers of a listing, newest first, as a client
+// fetching what arrived works through them.
+func newestFirst(listing map[int]string) []int {
+	var out []int
+	for n := range listing {
+		out = append(out, n)
+	}
+	slices.SortFunc(out, func(a, b int) int { return b - a })
+	return out
+}
+
+// lost logs why the session was lost, with the -ERR line it ended after.
+func (h *held) lost(err error) {
+	slog.Info("pop3: session lost, the client logs in again", "client", h.id, "user", h.user,
+		"command", h.last, "err", err.Error(), "after", h.refused, "at", time.Now().UTC().Format(time.RFC3339Nano))
 }
 
 // step is one command of the cycle RETR, UIDL check, STAT check, NOOP. With
@@ -90,29 +167,45 @@ func (h *held) step(step int) error {
 	switch step % 4 {
 	case 0:
 		if h.next >= len(h.order) || len(h.retrieved) >= h.d.cfg.MessagesPerSession {
+			h.last = "NOOP"
 			return h.cl.cmd(h.col, "NOOP", "NOOP")
 		}
 		n := h.order[h.next]
 		h.next++
-		if err := h.cl.retr(h.col, n); err != nil {
+		h.last = "RETR"
+		sum, err := h.cl.body(h.col, n)
+		if err != nil {
 			return err
 		}
-		h.retrieved = append(h.retrieved, h.start[n])
+		uid := h.start[n]
+		h.retrieved = append(h.retrieved, uid)
+		if ref, ok := h.ref[uid]; ok {
+			var werr error
+			if sum != ref {
+				werr = fmt.Errorf("pop3: RETR %d (%s) answered other bytes than an uncut RETR of it: %w", n, uid, errWrong)
+			}
+			if err := h.observe("RETR check", werr); err != nil {
+				return err
+			}
+		}
 		if !h.d.cfg.Delete || len(h.retrieved)%2 == 1 {
 			return nil
 		}
+		h.last = "DELE"
 		if err := h.cl.cmd(h.col, "DELE", "DELE "+strconv.Itoa(n)); err != nil {
 			return err
 		}
 		h.deleted[n] = true
 		return nil
 	case 1:
+		h.last = "UIDL"
 		got, err := h.cl.uidl(h.col, "UIDL")
 		if err != nil {
 			return err
 		}
 		return h.observe("UIDL check", h.numbering(got))
 	case 2:
+		h.last = "STAT"
 		count, err := h.cl.stat(h.col)
 		if err != nil {
 			return err
@@ -123,6 +216,7 @@ func (h *held) step(step int) error {
 		}
 		return h.observe("STAT check", werr)
 	default:
+		h.last = "NOOP"
 		return h.cl.cmd(h.col, "NOOP", "NOOP")
 	}
 }
@@ -160,12 +254,14 @@ func (h *held) observe(row string, err error) error {
 // ended logs what the session retrieved and deleted, for a check of the read
 // marks after the run.
 func (h *held) ended(quit bool) {
+	h.logged = true
 	var deleted []string
 	for n := range h.deleted {
 		deleted = append(deleted, h.start[n])
 	}
 	slog.Info("pop3: held session ended", "client", h.id, "user", h.user, "quit", quit,
 		"retrieved", strings.Join(h.retrieved, ","), "deleted", strings.Join(deleted, ","),
+		"read_before", strings.Join(h.readBefore, ","),
 		"at", time.Now().UTC().Format(time.RFC3339Nano))
 }
 
@@ -184,15 +280,7 @@ func (h *held) check(ctx context.Context, row string, quit bool) {
 func (h *held) recheck(ctx context.Context, quit bool) error {
 	// The check's own commands stay out of the run's rows.
 	scratch := stats.New()
-	var cl *client
-	var err error
-	// A lost session may hold the maildrop lock until the server notices.
-	for until := time.Now().Add(h.d.cfg.Timeout); ; {
-		cl, err = h.d.login(ctx, scratch, h.user)
-		if err == nil || !errors.Is(err, errRefused) || time.Now().After(until) || !pause(ctx, h.d.cfg.Pace) {
-			break
-		}
-	}
+	cl, err := h.d.loginWhenFree(ctx, scratch, h.user)
 	if err != nil {
 		return err
 	}
@@ -215,6 +303,30 @@ func (h *held) recheck(ctx context.Context, quit bool) error {
 		}
 	}
 	return cl.cmd(scratch, "QUIT", "QUIT")
+}
+
+// loginWhenFree logs in, trying again every Pace until Timeout while the
+// maildrop is locked: a lost session may hold the lock until the server
+// notices.
+func (d *Driver) loginWhenFree(ctx context.Context, col *stats.Collector, user string) (*client, error) {
+	until := time.Now().Add(d.cfg.Timeout)
+	for {
+		cl, err := d.login(ctx, col, user)
+		if err == nil || !errors.Is(err, errRefused) || time.Now().After(until) || !pause(ctx, d.cfg.Pace) {
+			return cl, err
+		}
+	}
+}
+
+// body retrieves message n and returns the digest of its unstuffed lines.
+func (c *client) body(col *stats.Collector, n int) ([sha256.Size]byte, error) {
+	t0 := time.Now()
+	lines, err := c.lines("RETR " + strconv.Itoa(n))
+	col.Observe("RETR", time.Since(t0), err)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256([]byte(strings.Join(lines, "\r\n"))), nil
 }
 
 // login opens a session for user.
