@@ -41,6 +41,8 @@ type fakeSieve struct {
 	corruptGet  bool // GETSCRIPT answers other content than was stored
 	omitList    bool // LISTSCRIPTS leaves the scripts out
 	keepDeleted bool // DELETESCRIPT answers OK and keeps the script
+	// refuseDelete answers DELETESCRIPT of this name NO and keeps it.
+	refuseDelete string
 	// putsAllowed refuses every PUTSCRIPT after this many with NO (QUOTA).
 	putsAllowed int
 	// tryLater answers the tryLaterNth command of this verb with NO
@@ -190,6 +192,8 @@ func (f *fakeSieve) handle(conn net.Conn) {
 				reply = "NO (NONEXISTENT) \"no such script\""
 			case a[0] == f.active:
 				reply = "NO (ACTIVE) \"script is active\""
+			case a[0] == f.refuseDelete:
+				reply = "NO \"Server error deleting script.\""
 			case run && !f.keepDeleted:
 				delete(f.scripts, a[0])
 			}
@@ -296,6 +300,29 @@ func TestRunClient(t *testing.T) {
 		{name: "a new session takes the scripts an earlier one left", profile: "put=1,rename=1,list=1,get=1", logins: 1,
 			setup: func(f *fakeSieve) { f.scripts["loadtest-0-1-r"] = "left by an earlier session" },
 			rows:  []row{{"RENAMESCRIPT", -1, 0}, {"LISTSCRIPTS check", -1, 0}, {"GETSCRIPT check", -1, 0}}},
+		// The pairs of docs-internal#666 were left by the run before it, on a
+		// server that answered commands with other commands' replies.
+		{name: "a slot whose two names an earlier run left keeps one", profile: "put=1,rename=1,list=1,get=1", logins: 1,
+			setup: func(f *fakeSieve) {
+				f.scripts["loadtest-0-1"], f.scripts["loadtest-0-1-r"] = "left by an earlier run", "left by an earlier run"
+			},
+			rows: []row{{"DELETESCRIPT pair", 1, 0}, {"RENAMESCRIPT", -1, 0}, {"LISTSCRIPTS check", -1, 0}, {"GETSCRIPT check", -1, 0}}},
+		// Deleting the active name would be refused NO (ACTIVE): an error in the pair row.
+		{name: "a slot whose two names an earlier run left keeps the active one", profile: "put=1,rename=1,list=1,get=1", logins: 1,
+			setup: func(f *fakeSieve) {
+				f.scripts["loadtest-0-0"], f.scripts["loadtest-0-0-r"] = "left by an earlier run", "left by an earlier run"
+				f.active = "loadtest-0-0-r"
+			},
+			rows: []row{{"DELETESCRIPT pair", 1, 0}, {"RENAMESCRIPT", -1, 0}, {"LISTSCRIPTS check", -1, 0}, {"GETSCRIPT check", -1, 0}}},
+		{name: "a slot whose pair cannot be undone goes on", profile: "put=1,list=1,get=1", logins: 1,
+			setup: func(f *fakeSieve) {
+				f.scripts["loadtest-0-1"], f.scripts["loadtest-0-1-r"] = "left by an earlier run", "left by an earlier run"
+				f.refuseDelete = "loadtest-0-1-r"
+			},
+			rows: []row{{"DELETESCRIPT pair", 1, 1}, {"LISTSCRIPTS check", -1, 0}}},
+		{name: "a slot with one name deletes nothing", profile: "put=1,rename=1,list=1,get=1", logins: 1,
+			setup: func(f *fakeSieve) { f.scripts["loadtest-0-1-r"] = "left by an earlier session" },
+			rows:  []row{{"DELETESCRIPT pair", 0, 0}, {"RENAMESCRIPT", -1, 0}}},
 		{name: "NO: a refused PUTSCRIPT keeps what the client stored", profile: "put=1,get=1", scripts: 1, logins: 1,
 			setup: func(f *fakeSieve) { f.putsAllowed = 1 },
 			rows:  []row{{"PUTSCRIPT", -1, -1}, {"GETSCRIPT check", -1, 0}}},
