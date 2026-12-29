@@ -25,13 +25,14 @@ import (
 	"github.com/yarilomail/yarilo-loadtest/internal/jmapdrv"
 	"github.com/yarilomail/yarilo-loadtest/internal/lmtp"
 	"github.com/yarilomail/yarilo-loadtest/internal/pop3drv"
+	"github.com/yarilomail/yarilo-loadtest/internal/sievedrv"
 	"github.com/yarilomail/yarilo-loadtest/internal/stats"
 
 	"github.com/yarilomail/yarilo-loadtest/internal/stallwatch"
 )
 
 var (
-	flagProtocol = flag.String("protocol", "", "protocol driver: lmtp | imap | pop3 | jmap")
+	flagProtocol = flag.String("protocol", "", "protocol driver: lmtp | imap | pop3 | jmap | managesieve")
 	flagAddr     = flag.String("addr", "", "host:port of the target listener")
 
 	flagConcurrency = flag.Int("concurrency", 10, "concurrent clients")
@@ -61,7 +62,7 @@ var (
 	flagCreate     = flag.Bool("create-mailboxes", true, "create the mailbox set before the run")
 	flagMsgs       = flag.Int("msgs", 100, "message count each client keeps its mailbox near")
 	flagProfileStr = flag.String("profile", "",
-		"IMAP command or JMAP operation weights, e.g. 'append=30,fetch=30,store=15' or 'read=40,changes=25,flag=15'; empty uses the driver's default")
+		"IMAP command, JMAP operation or ManageSieve command weights, e.g. 'append=30,fetch=30,store=15', 'read=40,changes=25,flag=15' or 'put=20,get=30'; empty uses the driver's default")
 
 	flagIdle        = flag.Int("idle", 0, "IMAP: clients that each hold a session in IDLE for the run")
 	flagIdleRefresh = flag.Duration("idle-refresh", time.Minute, "IMAP: how often an IDLE client ends its IDLE with DONE and starts another")
@@ -73,6 +74,10 @@ var (
 	flagRetr = flag.Int("retr", 10, "messages one POP3 session retrieves; 0 surveys without retrieving")
 	flagDele = flag.Bool("delete", false, "POP3: delete what was retrieved — consumes the corpus")
 	flagUIDL = flag.Bool("uidl", false, "POP3: ask for the unique-id listing as a keep-mail-on-server client does")
+
+	flagStartTLS   = flag.Bool("starttls", false, "ManageSieve: upgrade the connection with STARTTLS before the login")
+	flagScripts    = flag.Int("scripts", 2, "ManageSieve: scripts each client keeps")
+	flagScriptSize = flag.Int("script-size", 512, "ManageSieve: bytes each stored script is padded to")
 
 	flagWindow      = flag.Int("window", 20, "JMAP: messages one Email/query returns")
 	flagBodies      = flag.Bool("bodies", false, "JMAP: ask Email/get for body values, not metadata alone")
@@ -145,8 +150,10 @@ func main() {
 		err = runPOP3(ctx, c)
 	case "jmap":
 		err = runJMAP(ctx, c, src)
+	case "managesieve":
+		err = runManageSieve(ctx, c)
 	case "":
-		fail("-protocol is required (lmtp | imap | pop3 | jmap)")
+		fail("-protocol is required (lmtp | imap | pop3 | jmap | managesieve)")
 	default:
 		fail("unknown protocol %q", *flagProtocol)
 	}
@@ -253,6 +260,49 @@ func runPOP3(ctx context.Context, c *stats.Collector) error {
 		StopOnError:     *flagStopOnError,
 		MaxErrorsInARow: *flagMaxErrRow,
 	}, c, d.Session)
+}
+
+// runManageSieve holds persistent ManageSieve sessions that edit each client's
+// own scripts and check what the server gives back.
+func runManageSieve(ctx context.Context, c *stats.Collector) error {
+	users, uerr := expandRecipients("-users", *flagUsers)
+	if uerr != nil {
+		fail("%v", uerr)
+	}
+	if len(users) == 0 {
+		fail("-users is required for the managesieve driver")
+	}
+	profile, perr := sievedrv.ParseProfile(*flagProfileStr)
+	if perr != nil {
+		fail("%v", perr)
+	}
+	d, err := sievedrv.New(sievedrv.Config{
+		Addr:       *flagAddr,
+		Users:      users,
+		Password:   password,
+		StartTLS:   *flagStartTLS,
+		Insecure:   *flagInsecure,
+		Timeout:    *flagTimeout,
+		Scripts:    *flagScripts,
+		ScriptSize: *flagScriptSize,
+		Profile:    profile,
+	})
+	if err != nil {
+		fail("%v", err)
+	}
+	slog.Info("loadtest: starting", "protocol", "managesieve", "addr", *flagAddr,
+		"users", len(users), "clients", *flagConcurrency, "starttls", *flagStartTLS,
+		"scripts", *flagScripts, "script_size", *flagScriptSize)
+
+	return driver.Run(ctx, driver.Options{
+		Addr:            *flagAddr,
+		Concurrency:     *flagConcurrency,
+		Duration:        *flagDuration,
+		Iterations:      *flagIterations,
+		RampUp:          *flagRampUp,
+		StopOnError:     *flagStopOnError,
+		MaxErrorsInARow: *flagMaxErrRow,
+	}, c, d.RunClient)
 }
 
 // runJMAP drives the request chain a mail client issues: session discovery
