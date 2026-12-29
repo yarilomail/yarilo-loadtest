@@ -49,6 +49,7 @@ seed before 0.8.0.
 | IMAP | implemented — APPEND/FETCH/STORE/SEARCH over a configurable mailbox set |
 | POP3 | implemented — full sessions, bounded retrieval, optional DELE |
 | JMAP | implemented — session discovery, Mailbox/get, chained Email/query+get |
+| ManageSieve | implemented — persistent sessions that store, read, list and activate scripts and check what the server returns |
 
 ## Usage
 
@@ -249,6 +250,36 @@ expensive at the end. `-retr 0` surveys without retrieving.
 the point if you are measuring that path, and destroys the mailboxes every
 other run measures against if you are not. The run logs a warning when it is
 enabled.
+
+### ManageSieve
+
+```sh
+yarilo-loadtest -protocol managesieve \
+  -addr yarilo-managesieve-login:4190 -starttls -insecure \
+  -users u1@d00001.test:150 -password-env STAND_PASSWORD \
+  -concurrency 16 -duration 3m
+```
+
+**Persistent sessions**, as in the IMAP driver. A ManageSieve client stays
+connected while its user edits filters, and a session that lives through a
+backend restart is the thing this driver measures. A session that fails drops,
+and the client logs in again; each drop is logged with its time and the command
+it hit, so a run across a restart can be read against the restart.
+
+Each client keeps `-scripts` scripts of about `-script-size` bytes, named
+`loadtest-<client>-<n>`, so two clients of one user never write the same
+script. The client remembers what it stored and checks the server's answers:
+
+- `GETSCRIPT` must return the exact content the client last put.
+- `LISTSCRIPTS` must list every script the client stored.
+
+A wrong answer is an error and drops the session. A command that reads a
+script the client has not stored yet stores it first.
+
+The default mix is `put=20,get=30,list=20,activate=10,check=5,havespace=5,noop=10`;
+`-profile` takes the same names. `-starttls` upgrades the connection before
+the login (RFC 5804 §2.2); the login is `AUTHENTICATE "PLAIN"`, and an error
+never prints the credentials or a script body.
 
 ### JMAP
 
@@ -488,7 +519,7 @@ Kubernetes Job fails without anything parsing the output.
 
 | Flag | Default | Meaning |
 |:---|:---|:---|
-| `-protocol` | — | driver to run: `lmtp`, `imap`, `pop3`, `jmap` |
+| `-protocol` | — | driver to run: `lmtp`, `imap`, `pop3`, `jmap`, `managesieve` |
 | `-addr` | — | `host:port` of the target listener |
 | `-concurrency` | 10 | concurrent clients |
 | `-duration` | — | run for this long |
@@ -523,8 +554,11 @@ Kubernetes Job fails without anything parsing the output.
 | `-retr` | 10 | POP3: messages one session retrieves; `0` surveys without retrieving |
 | `-delete` | false | POP3: `DELE` what was retrieved — consumes the corpus |
 | `-uidl` | false | POP3: ask for the unique-id listing |
+| `-starttls` | false | ManageSieve: upgrade the connection with `STARTTLS` before the login |
+| `-scripts` | 2 | ManageSieve: scripts each client keeps |
+| `-script-size` | 512 | ManageSieve: bytes each stored script is padded to |
 | `-msgs` | 100 | messages each client keeps its mailbox near; `0` disables the steady state for read-only runs |
-| `-profile` | — | command weights, e.g. `append=30,fetch=20` |
+| `-profile` | — | command weights, e.g. `append=30,fetch=20` (IMAP) or `put=20,get=30` (ManageSieve) |
 | `-mailboxes` | — | explicit per-user mailbox names |
 | `-mailboxes-per-user` | 0 | generate `Load1 … LoadN` instead of a list |
 | `-create-mailboxes` | true | create the set before the run |
